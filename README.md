@@ -1,398 +1,296 @@
-# Clasificador de tipos de vehículos
+# Clasificador de tipos de vehículos con MIO-TCD
 
-Pipeline de detección y clasificación de vehículos pensado para macOS con Apple Silicon.
+Pipeline para macOS Apple Silicon:
 
-El sistema utiliza dos modelos:
+1. **MIO-TCD Classification** aporta recortes reales provenientes de cámaras de tráfico.
+2. **EfficientNet-B0** se entrena por transfer learning para clasificar el tipo de vehículo.
+3. **YOLO26n** localiza vehículos en cada frame del video.
+4. **OpenCV** clasifica cada recorte con el modelo ONNX y dibuja el resultado.
 
-1. **YOLO nano preentrenado** para localizar vehículos en cada frame.
-2. **EfficientNet-B0**, entrenada mediante transfer learning, para clasificar cada vehículo detectado.
-3. **OpenCV** para leer video o cámara, ejecutar el clasificador exportado a ONNX y mostrar las detecciones en tiempo real.
-
-## Clases
-
-El clasificador reconoce las siguientes clases:
+## Clases finales
 
 - bus
-- hatchback
+- car
 - motorcycle
 - pickup
-- sedan
-- suv
 - truck
+- van
+
+Mapeo desde MIO-TCD:
+
+- Bus -> bus
+- Car -> car
+- Motorcycle -> motorcycle
+- Pickup truck -> pickup
+- Work van -> van
+- Single unit truck + Articulated truck -> truck
 
 ## 1. Crear entorno
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-
-pip install -U pip
-pip install -r requirements.txt
+python -m pip install -U pip
+python -m pip install -r requirements.txt
 ```
 
-El proyecto utiliza PyTorch con soporte para `MPS` cuando está disponible, permitiendo aprovechar la GPU de Apple Silicon.
-
----
-
-## 2. Descargar dataset
-
-El proyecto utiliza el dataset:
-
-`Vehicle Classification Dataset by iHasib`
-
-La descarga se realiza automáticamente mediante KaggleHub.
+## 2. Descargar MIO-TCD Classification
 
 ```bash
 python download_dataset.py
 ```
 
-El script descarga el dataset y copia los archivos dentro de:
+El script descarga el TAR oficial, lo extrae dentro de:
 
 ```text
 data/raw/
 ```
 
-No es necesario descargar ni descomprimir el dataset manualmente.
+y elimina el TAR una vez terminada la extracción para no ocupar espacio doble.
 
-El dataset original contiene 10 clases. Para este proyecto se utilizan:
-
-```text
-Bike        -> motorcycle
-Hatchback   -> hatchback
-Sedan       -> sedan
-SUV         -> suv
-Pickup      -> pickup
-Truck       -> truck
-Bus         -> bus
-```
-
-Inicialmente se ignoran:
-
-```text
-Easy-Bike
-CNG
-MPV
-```
-
-Después de descargarlo, se recomienda revisar algunas imágenes de cada categoría para comprobar que las etiquetas sean adecuadas, especialmente:
-
-- Bike / motorcycle
-- Pickup
-- Truck
-- SUV
-
----
-
-## 3. Preparar dataset
-
-El dataset descargado se transforma automáticamente a la estructura necesaria para `torchvision.datasets.ImageFolder`.
-
-Ejecutar:
+Si ya descargaste el TAR manualmente:
 
 ```bash
-python prepare_dataset.py --clean
+python download_dataset.py --archive ~/Downloads/MIO-TCD-Classification.tar
 ```
 
-El script realiza la separación en:
+> El dataset oficial completo es grande. Solo se necesita completo para preparar el subconjunto; el entrenamiento no usa las 648.959 imágenes salvo que explícitamente quites el límite.
 
-```text
-70% entrenamiento
-15% validación
-15% test
+## 3. Crear un subconjunto balanceado
+
+Recomendado para la primera versión:
+
+```bash
+python prepare_dataset.py --clean --max-per-class 1200
 ```
 
-y genera:
+Esto deja como máximo 1.200 imágenes por clase, unas 7.200 en total.
+
+El script intenta respetar el split oficial `train/test` de MIO-TCD cuando está disponible. `validation` se obtiene de `train` si el dataset no trae uno separado.
+
+Genera:
 
 ```text
 data/processed/
 ├── train/
 │   ├── bus/
-│   ├── hatchback/
+│   ├── car/
 │   ├── motorcycle/
 │   ├── pickup/
-│   ├── sedan/
-│   ├── suv/
-│   └── truck/
-│
+│   ├── truck/
+│   └── van/
 ├── val/
-│   ├── ...
-│
 └── test/
-    └── ...
 ```
 
-### Limitar imágenes por clase
+Por defecto usa **hard links** cuando es posible, para no duplicar físicamente las imágenes entre `raw` y `processed`.
 
-Opcionalmente se puede limitar la cantidad máxima de imágenes utilizadas por clase:
+Si preferís copias independientes:
 
 ```bash
-python prepare_dataset.py --clean --max-per-class 800
+python prepare_dataset.py --clean --max-per-class 1200 --copy
 ```
 
-Esto puede resultar útil para reducir el tiempo de entrenamiento y evitar grandes diferencias entre clases.
+Después de verificar que `data/processed/` funciona, podés eliminar `data/raw/` para liberar espacio. Los hard links dentro de `processed` siguen siendo válidos aunque borres los nombres originales de `raw`.
 
-Para una primera prueba se recomienda utilizar entre **400 y 800 imágenes por clase**.
-
----
-
-## 4. Entrenar clasificador
-
-Ejecutar:
+## 4. Entrenar
 
 ```bash
 python train.py
 ```
 
-El modelo utilizado es **EfficientNet-B0 preentrenado en ImageNet**.
+El modelo usa EfficientNet-B0 preentrenada en ImageNet y aprovecha `mps` automáticamente en Apple Silicon.
 
-Se reemplaza su capa de clasificación final para reconocer las siete clases del proyecto y posteriormente se realiza transfer learning.
-
-El entrenamiento utiliza automáticamente:
-
-```text
-MPS -> Apple Silicon
-CUDA -> GPU NVIDIA
-CPU -> fallback
-```
-
-El mejor modelo obtenido durante el entrenamiento se guarda en:
+Checkpoint:
 
 ```text
 models/vehicle_classifier_best.pt
 ```
 
----
-
 ## 5. Evaluar
-
-Ejecutar:
 
 ```bash
 python evaluate.py
 ```
 
-La evaluación utiliza el conjunto `test` y calcula métricas como:
+Revisá especialmente confusiones entre:
 
-- accuracy
-- precision
-- recall
-- F1-score
-- matriz de confusión
-
-Se recomienda revisar especialmente posibles confusiones entre:
-
-```text
-sedan     vs hatchback
-SUV       vs pickup
-pickup    vs truck
-```
-
-Estas categorías presentan características visuales similares y probablemente sean las más difíciles de distinguir.
-
----
+- car vs pickup
+- pickup vs truck
+- car vs van
+- van vs truck
 
 ## 6. Exportar a ONNX
-
-Una vez entrenado el modelo:
 
 ```bash
 python export_onnx.py
 ```
 
-Se generan:
+Genera:
 
 ```text
 models/vehicle_classifier.onnx
 models/classes.json
 ```
 
-El archivo `.onnx` permite ejecutar el clasificador directamente mediante OpenCV DNN, sin necesidad de utilizar PyTorch durante la inferencia.
+## 7. Video en tiempo real
 
----
-
-## 7. Clasificación sobre video
-
-El sistema combina:
-
-```text
-Video
-  ↓
-OpenCV
-  ↓
-YOLO
-  ↓
-Detección del vehículo
-  ↓
-Recorte de la imagen
-  ↓
-EfficientNet-B0
-  ↓
-Tipo de vehículo
-```
-
-YOLO se utiliza únicamente para localizar vehículos.
-
-El clasificador EfficientNet-B0 entrenado en este proyecto determina posteriormente si el vehículo es:
-
-```text
-bus
-hatchback
-motorcycle
-pickup
-sedan
-suv
-truck
-```
-
-### Webcam
+Webcam:
 
 ```bash
 python realtime.py --source 0
 ```
 
-### Archivo de video
+Video:
 
 ```bash
 python realtime.py --source ./videos/transito.mp4
 ```
 
-Presionar:
+YOLO26n detecta inicialmente las clases gruesas de COCO (`car`, `truck`, `bus`, `motorcycle`). El clasificador entrenado con MIO-TCD refina el recorte a una de las seis clases del proyecto.
 
-```text
-q
-```
+Salir con `q`.
 
-para cerrar la aplicación.
+## Flujo recomendado en una MacBook M1 Pro de 16 GB
 
----
-
-## Flujo completo
-
-La primera ejecución del proyecto puede hacerse con:
+Primera prueba:
 
 ```bash
-python download_dataset.py
-
-python prepare_dataset.py --clean --max-per-class 800
-
+python prepare_dataset.py --clean --max-per-class 500
 python train.py
+```
 
+Modelo principal:
+
+```bash
+python prepare_dataset.py --clean --max-per-class 1200
+python train.py
 python evaluate.py
-
 python export_onnx.py
-
 python realtime.py --source 0
 ```
 
----
+No hace falta cargar todas las imágenes en RAM: PyTorch las lee por batches (`BATCH_SIZE=16`).
 
-## Estructura esperada
+## Dataset
 
-```text
-vehicle_classifier_project/
-├── data/
-│   ├── raw/
-│   └── processed/
-│
-├── models/
-│
-├── videos/
-│
-├── download_dataset.py
-├── prepare_dataset.py
-├── data.py
-├── model.py
-├── train.py
-├── evaluate.py
-├── export_onnx.py
-├── realtime.py
-├── config.py
-├── requirements.txt
-└── README.md
+MIO-TCD fue creado con imágenes capturadas por cámaras de tráfico en Canadá y Estados Unidos, en distintos momentos del día y del año. El conjunto de clasificación contiene 648.959 recortes distribuidos en 11 categorías.
+
+Licencia del dataset: CC BY-NC-SA 4.0. Si se utiliza en un trabajo académico, citar el paper oficial de MIO-TCD.
+
+# Cambio de entrenamiento: MIO-TCD + BMD-45
+
+## Por qué
+
+El modelo anterior usa `car` de MIO-TCD. Esa clase es gruesa y puede contener
+sedanes, hatchbacks, crossovers y SUVs. Si queremos predecir `SUV` explícitamente,
+no conviene mantener esos ejemplos como `car`, porque introducirían etiquetas
+contradictorias.
+
+## Clases finales
+
+- bus
+- car
+- motorcycle
+- pickup
+- suv
+- truck
+- van
+
+## Fuentes usadas
+
+- `car`: BMD-45 (`Hatchback` + `Sedan`)
+- `suv`: BMD-45 (`SUV`)
+- `pickup`: MIO-TCD (`Pickup truck`)
+- `van`: MIO-TCD (`Work van`) + BMD-45 (`Van`)
+- `truck`: MIO-TCD (`Single unit truck` + `Articulated truck`)
+- `bus`: MIO-TCD (`Bus`)
+- `motorcycle`: MIO-TCD (`Motorcycle`)
+
+MIO-TCD `Car` se excluye intencionalmente.
+
+## 1. Instalar dependencia nueva
+
+```bash
+python -m pip install -r requirements.txt
 ```
 
----
+## 2. Mantener MIO-TCD
 
-## Recomendaciones para las imágenes
+No borres `data/raw/` si ahí ya tenés MIO-TCD.
 
-No es necesario comenzar buscando imágenes manualmente.
+## 3. Extraer un subset de BMD-45 por streaming
 
-Primero se recomienda entrenar y evaluar el modelo utilizando únicamente el dataset existente.
+No se descarga BMD-45 completo. Sólo se leen ejemplos progresivamente y se
+conservan los crops necesarios.
 
-Después del primer entrenamiento, se puede probar el modelo sobre videos similares al escenario real donde se utilizará el sistema.
-
-Si determinadas clases tienen bajo rendimiento, se pueden incorporar imágenes propias.
-
-Por ejemplo:
-
-```text
-SUV       -> agregar imágenes de SUV
-Pickup    -> agregar imágenes de pickups
-Truck     -> agregar imágenes de camiones
+```bash
+python download_bmd45.py --clean --train-per-class 1000 --test-per-class 200
 ```
 
-Es preferible conseguir imágenes variadas en:
-
-- modelo de vehículo
-- color
-- ángulo
-- distancia
-- iluminación
-- fondo
-- resolución
-
-antes que agregar muchas imágenes casi idénticas.
-
-### Evitar frames repetidos
-
-Si se extraen imágenes desde videos, no utilizar muchos frames consecutivos del mismo vehículo.
-
-Por ejemplo, es mejor tener:
+Genera aproximadamente:
 
 ```text
-100 vehículos diferentes
+data/bmd45_crops/
+  train/
+    car/
+    suv/
+    van/
+  test/
+    car/
+    suv/
+    van/
 ```
 
-que:
+## 4. Generar dataset combinado
+
+```bash
+python prepare_dataset.py --clean --max-per-class 1200
+```
+
+El resultado queda en `data/processed/` con las 7 clases.
+
+## 5. Reentrenar y exportar
+
+```bash
+python train.py
+python evaluate.py
+python export_onnx.py
+```
+
+El ONNX viejo no sirve porque tenía 6 salidas. El nuevo debe tener 7 y contener
+`suv` en `models/classes.json`.
+
+## 6. Probar video
+
+```bash
+python realtime.py --source ./videos/transito.mp4 --debug
+```
+
+Controles:
+
+- espacio: pausar/reanudar
+- `n`: avanzar un frame cuando está pausado
+- `q`: salir
+
+## Hard examples propios (recomendado)
+
+Después del primer entrenamiento mixto, guardá ejemplos reales de la cámara que
+vas a usar, sobre todo traseras de SUV, pickup, van y auto.
 
 ```text
-100 frames del mismo vehículo
+data/custom/
+  train/
+    car/
+    suv/
+    pickup/
+    van/
+  test/
+    car/
+    suv/
+    pickup/
+    van/
 ```
 
-Los frames consecutivos contienen prácticamente la misma información y pueden provocar que el modelo memorice los datos.
-
-### Evitar fuga de datos
-
-Si se utilizan videos propios, no colocar frames del mismo video tanto en entrenamiento como en test.
-
-Lo recomendable es separar los videos completos:
-
-```text
-videos A, B, C -> train
-
-video D        -> validation
-
-video E        -> test
-```
-
-Esto permite evaluar mejor si el modelo realmente generaliza a situaciones que no vio durante el entrenamiento.
-
----
-
-## Escala recomendada
-
-Para una primera versión del proyecto, una escala razonable es:
-
-```text
-400 - 800 imágenes por clase
-```
-
-para un total aproximado de:
-
-```text
-2.800 - 5.600 imágenes
-```
-
-con siete categorías.
-
-Esta cantidad permite realizar transfer learning con EfficientNet-B0 sin requerir un dataset excesivamente grande y mantiene el entrenamiento manejable en una MacBook con Apple Silicon.
+Volvé a ejecutar `prepare_dataset.py` y reentrená. No uses frames consecutivos
+del mismo vehículo en train y test.
