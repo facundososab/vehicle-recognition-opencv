@@ -6,4 +6,4 @@ numpy>=1.26,<3
 Pillow>=10
 scikit-learn>=1.5
 onnx>=1.16
-datasets>=4.0
+kagglehub>=0.3.13

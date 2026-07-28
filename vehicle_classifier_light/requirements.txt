@@ -1,9 +1,0 @@
-torch>=2.5
-torchvision>=0.20
-ultralytics>=8.3
-opencv-python>=4.10
-numpy>=1.26,<3
-Pillow>=10
-scikit-learn>=1.5
-onnx>=1.16
-kagglehub>=0.3.13
