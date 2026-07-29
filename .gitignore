@@ -1,3 +1,6 @@
 .DS_STORE
 .venv
 data/*
+
+videos/buenos-aires-uade.mov
+videos/estambul.mov

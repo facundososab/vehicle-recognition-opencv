@@ -32,11 +32,11 @@ def main():
         dynamo=False,
     )
 
-    with open(MODEL_DIR / "classes.json", "w", encoding="utf-8") as file:
-        json.dump(class_names, file, ensure_ascii=False, indent=2)
+    with open(MODEL_DIR / "classes.json", "w", encoding="utf-8") as f:
+        json.dump(class_names, f, ensure_ascii=False, indent=2)
 
     print(f"ONNX exportado a: {output_path}")
-    print(f"Clases exportadas: {class_names}")
+    print(f"Clases exportadas a: {MODEL_DIR / 'classes.json'}")
 
 
 if __name__ == "__main__":

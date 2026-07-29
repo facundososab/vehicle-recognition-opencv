@@ -9,32 +9,20 @@ from config import BATCH_SIZE, IMAGENET_MEAN, IMAGENET_STD, IMG_SIZE
 
 def train_transform():
     return transforms.Compose([
-        # Variaciones moderadas para generalizar mejor a cámaras/video.
-        transforms.RandomResizedCrop(
-            IMG_SIZE,
-            scale=(0.78, 1.0),
-            ratio=(0.85, 1.15),
-        ),
+        transforms.Resize((IMG_SIZE, IMG_SIZE)),
         transforms.RandomHorizontalFlip(p=0.5),
-        transforms.RandomPerspective(
-            distortion_scale=0.12,
-            p=0.25,
+        transforms.RandomRotation(6),
+        transforms.ColorJitter(
+            brightness=0.25,
+            contrast=0.25,
+            saturation=0.20,
+            hue=0.04,
         ),
-        transforms.RandomRotation(5),
-        transforms.RandomApply([
-            transforms.ColorJitter(
-                brightness=0.25,
-                contrast=0.25,
-                saturation=0.20,
-                hue=0.03,
-            )
-        ], p=0.7),
-        transforms.RandomAutocontrast(p=0.10),
         transforms.ToTensor(),
         transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
         transforms.RandomErasing(
-            p=0.20,
-            scale=(0.02, 0.10),
+            p=0.15,
+            scale=(0.02, 0.12),
             ratio=(0.5, 2.0),
         ),
     ])
@@ -56,11 +44,7 @@ def make_loaders(base_dir: Path, batch_size: int = BATCH_SIZE):
     if train_ds.classes != val_ds.classes or train_ds.classes != test_ds.classes:
         raise RuntimeError("Las clases de train/val/test no coinciden")
 
-    common = dict(
-        batch_size=batch_size,
-        num_workers=2,
-        persistent_workers=False,
-    )
+    common = dict(batch_size=batch_size, num_workers=2)
     train_loader = DataLoader(train_ds, shuffle=True, **common)
     val_loader = DataLoader(val_ds, shuffle=False, **common)
     test_loader = DataLoader(test_ds, shuffle=False, **common)
