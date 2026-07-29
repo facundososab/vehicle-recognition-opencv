@@ -1,6 +1,10 @@
-.DS_STORE
-.venv
 data/*
 
-videos/buenos-aires-uade.mov
-videos/estambul.mov
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+models/*.pt
+models/*.onnx
+models/history.json

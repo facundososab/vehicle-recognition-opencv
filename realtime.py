@@ -13,35 +13,33 @@ from config import (
     IMAGENET_STD,
     IMG_SIZE,
     MODEL_DIR,
+    TRUCK_OVERRIDE_CONF,
+    TRUCK_OVERRIDE_MARGIN,
     VIDEO_CLASSIFIER_CONF,
     VIDEO_CLASS_MARGIN,
     VIDEO_CROP_PADDING,
     VIDEO_DETECTOR_CONF,
-    VIDEO_DIRECT_DETECTOR_CONF,
+    VIDEO_EARLY_CONF,
     VIDEO_EMA_ALPHA,
     VIDEO_MIN_CROP_SIZE,
     VIDEO_MIN_TRACK_FRAMES,
     VIDEO_TRACK_TTL,
 )
 
-COARSE_VEHICLE_CLASSES = {"car", "truck", "bus", "motorcycle"}
+DETECTOR_CLASSES = {"car", "truck", "bus", "motorcycle"}
+EXPECTED_FINE_CLASSES = {"car", "pickup", "suv", "van"}
+DIRECT_YOLO = {"bus", "motorcycle"}
 
-# El detector resuelve la categoría gruesa. El clasificador fino sólo compite
-# entre categorías plausibles. SUV ahora existe explícitamente.
-COARSE_TO_FINE = {
-    "car": {"car", "suv", "pickup", "van"},
-    "truck": {"truck", "pickup", "van"},
-    "bus": {"bus"},
-    "motorcycle": {"motorcycle"},
-}
 
-# Bus y moto son suficientemente específicos en COCO. Truck NO se toma directo
-# porque una pickup puede aparecer como truck y queremos darle oportunidad al
-# clasificador fino de corregirla.
-DIRECT_YOLO_LABELS = {
-    "motorcycle": "motorcycle",
-    "bus": "bus",
-}
+@dataclass
+class Detection:
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+    coarse: str
+    detector_conf: float
+    track_id: int
 
 
 @dataclass
@@ -70,23 +68,27 @@ def preprocess_crop(crop_bgr: np.ndarray) -> np.ndarray:
 def load_classifier():
     onnx_path = MODEL_DIR / "vehicle_classifier.onnx"
     classes_path = MODEL_DIR / "classes.json"
+
     if not onnx_path.exists() or not classes_path.exists():
         raise FileNotFoundError(
-            "Falta el modelo ONNX o classes.json. Ejecutá: python export_onnx.py"
+            "Falta vehicle_classifier.onnx o classes.json. "
+            "Ejecutá: python export_onnx.py"
         )
 
     net = cv2.dnn.readNetFromONNX(str(onnx_path))
     net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
     net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
 
-    with open(classes_path, "r", encoding="utf-8") as f:
-        classes = json.load(f)
+    with classes_path.open("r", encoding="utf-8") as file:
+        classes = json.load(file)
 
-    if "suv" not in classes:
+    if set(classes) != EXPECTED_FINE_CLASSES:
         raise RuntimeError(
-            "El ONNX actual no contiene la clase 'suv'. Reentrená y ejecutá "
-            "python export_onnx.py antes de usar esta versión de realtime.py."
+            "Este realtime.py espera un clasificador de 4 clases: "
+            "car, pickup, suv, van. Reentrená y exportá el modelo nuevo. "
+            f"Encontradas: {classes}"
         )
+
     return net, classes
 
 
@@ -107,27 +109,15 @@ def expand_box(x1, y1, x2, y2, frame_width, frame_height, padding):
     )
 
 
-def constrain_probs(probs, coarse_name, class_names):
-    allowed = COARSE_TO_FINE.get(coarse_name)
-    if not allowed:
-        return probs.copy()
-
-    constrained = probs.copy()
-    for idx, class_name in enumerate(class_names):
-        if class_name not in allowed:
-            constrained[idx] = 0.0
-    return constrained
-
-
 def update_track(states, track_id, probs, frame_number, alpha):
     previous = states.get(track_id)
     if previous is None:
         state = TrackState(probs.copy(), 1, frame_number)
     else:
         state = TrackState(
-            (alpha * probs) + ((1.0 - alpha) * previous.probs),
-            previous.observations + 1,
-            frame_number,
+            probs=(alpha * probs) + ((1.0 - alpha) * previous.probs),
+            observations=previous.observations + 1,
+            last_seen_frame=frame_number,
         )
     states[track_id] = state
     return state
@@ -140,6 +130,7 @@ def choose_label(probs, class_names, min_confidence, min_margin):
     confidence = float(probs[best_idx])
     second = float(probs[second_idx]) if second_idx != best_idx else 0.0
     margin = confidence - second
+
     if confidence < min_confidence or margin < min_margin:
         return "unknown", confidence, margin
     return class_names[best_idx], confidence, margin
@@ -155,14 +146,20 @@ def cleanup_tracks(states, frame_number, ttl):
         del states[track_id]
 
 
-def draw_label(frame, x1, y1, x2, y2, text):
-    cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 255, 255), 2)
+def draw_label(frame, detection: Detection, text: str):
+    cv2.rectangle(
+        frame,
+        (detection.x1, detection.y1),
+        (detection.x2, detection.y2),
+        (255, 255, 255),
+        2,
+    )
     cv2.putText(
         frame,
         text,
-        (x1, max(20, y1 - 8)),
+        (detection.x1, max(20, detection.y1 - 8)),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.62,
+        0.58,
         (255, 255, 255),
         2,
         cv2.LINE_AA,
@@ -182,7 +179,6 @@ def main():
     parser.add_argument("--track-ttl", type=int, default=VIDEO_TRACK_TTL)
     parser.add_argument("--crop-padding", type=float, default=VIDEO_CROP_PADDING)
     parser.add_argument("--min-crop-size", type=int, default=VIDEO_MIN_CROP_SIZE)
-    parser.add_argument("--direct-det-conf", type=float, default=VIDEO_DIRECT_DETECTOR_CONF)
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
@@ -204,6 +200,7 @@ def main():
 
     while True:
         should_process = not paused or step_frame or display_frame is None
+
         if not should_process:
             shown = display_frame.copy()
             cv2.putText(
@@ -211,7 +208,7 @@ def main():
                 "PAUSA | ESPACIO: continuar | N: siguiente frame | Q: salir",
                 (15, 65),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.65,
+                0.62,
                 (255, 255, 255),
                 2,
                 cv2.LINE_AA,
@@ -233,6 +230,7 @@ def main():
         step_frame = False
         frame_number += 1
         start = time.perf_counter()
+        frame_h, frame_w = frame.shape[:2]
 
         result = detector.track(
             source=frame,
@@ -244,90 +242,138 @@ def main():
             verbose=False,
         )[0]
 
-        pending = []
-        crops = []
+        detections: list[Detection] = []
+        boxes = result.boxes
 
-        if result.boxes is not None:
-            for box_index, box in enumerate(result.boxes):
-                coarse_id = int(box.cls.item())
-                coarse_name = str(result.names[coarse_id]).lower()
-                detector_conf = float(box.conf.item())
-                if coarse_name not in COARSE_VEHICLE_CLASSES:
+        if boxes is not None:
+            for index in range(len(boxes)):
+                cls_idx = int(boxes.cls[index].item())
+                coarse = result.names[cls_idx]
+                if coarse not in DETECTOR_CLASSES:
                     continue
 
-                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
+                detector_conf = float(boxes.conf[index].item())
+                xyxy = boxes.xyxy[index].tolist()
+                x1, y1, x2, y2 = map(int, xyxy)
                 x1, y1, x2, y2 = expand_box(
-                    x1, y1, x2, y2,
-                    frame.shape[1], frame.shape[0],
-                    args.crop_padding,
+                    x1, y1, x2, y2, frame_w, frame_h, args.crop_padding
                 )
+
                 if x2 - x1 < args.min_crop_size or y2 - y1 < args.min_crop_size:
                     continue
 
-                if box.id is not None:
-                    track_id = int(box.id.item())
+                if boxes.id is not None:
+                    track_id = int(boxes.id[index].item())
                 else:
-                    track_id = -(frame_number * 10000 + box_index + 1)
+                    track_id = -(index + 1)
 
-                direct_label = DIRECT_YOLO_LABELS.get(coarse_name)
-                if direct_label and detector_conf >= args.direct_det_conf:
-                    text = f"{direct_label} {detector_conf:.0%}"
-                    if args.debug:
-                        text += f" | yolo={coarse_name} id={track_id}"
-                    draw_label(frame, x1, y1, x2, y2, text)
-                    continue
+                detections.append(
+                    Detection(x1, y1, x2, y2, coarse, detector_conf, track_id)
+                )
 
-                crop = frame[y1:y2, x1:x2]
+        # Bus/moto salen directo. Car y truck pasan por el clasificador fino.
+        fine_indices = [
+            i for i, detection in enumerate(detections)
+            if detection.coarse in {"car", "truck"}
+        ]
+        fine_probs: dict[int, np.ndarray] = {}
+
+        if fine_indices:
+            batch = []
+            valid_indices = []
+            for i in fine_indices:
+                d = detections[i]
+                crop = frame[d.y1:d.y2, d.x1:d.x2]
                 if crop.size == 0:
                     continue
-                crops.append(preprocess_crop(crop))
-                pending.append((x1, y1, x2, y2, coarse_name, detector_conf, track_id))
+                batch.append(preprocess_crop(crop))
+                valid_indices.append(i)
 
-        if crops:
-            batch = np.stack(crops, axis=0).astype(np.float32)
-            classifier.setInput(batch)
-            logits = classifier.forward()
-            batch_probs = softmax(logits)
+            if batch:
+                classifier.setInput(np.stack(batch, axis=0))
+                logits = classifier.forward()
+                probs_batch = softmax(logits)
+                for i, probs in zip(valid_indices, probs_batch):
+                    fine_probs[i] = probs
 
-            for item, probs in zip(pending, batch_probs):
-                x1, y1, x2, y2, coarse_name, detector_conf, track_id = item
-                constrained = constrain_probs(probs, coarse_name, class_names)
+        for index, detection in enumerate(detections):
+            if detection.coarse in DIRECT_YOLO:
+                label = detection.coarse
+                confidence = detection.detector_conf
+                margin = 1.0
+                observations = 1
+            else:
+                probs = fine_probs.get(index)
+                if probs is None:
+                    continue
+
                 state = update_track(
-                    track_states, track_id, constrained, frame_number, args.ema_alpha
+                    track_states,
+                    detection.track_id,
+                    probs,
+                    frame_number,
+                    args.ema_alpha,
                 )
-                label, confidence, margin = choose_label(
-                    state.probs, class_names, args.class_conf, args.class_margin
+                observations = state.observations
+                fine_label, fine_conf, margin = choose_label(
+                    state.probs,
+                    class_names,
+                    args.class_conf,
+                    args.class_margin,
                 )
-                if state.observations < args.min_track_frames:
-                    label = "unknown"
 
-                text = f"? {confidence:.0%}" if label == "unknown" else f"{label} {confidence:.0%}"
-                if args.debug:
-                    text += (
-                        f" | yolo={coarse_name} {detector_conf:.0%}"
-                        f" id={track_id} n={state.observations} m={margin:.0%}"
-                    )
-                draw_label(frame, x1, y1, x2, y2, text)
+                if observations < args.min_track_frames and fine_conf < VIDEO_EARLY_CONF:
+                    fine_label = "unknown"
+
+                if detection.coarse == "car":
+                    label = fine_label
+                    confidence = fine_conf
+                else:
+                    # YOLO=truck. Sólo corregimos a pickup/van si EfficientNet
+                    # está muy seguro; SUV/car no deberían reemplazar un truck.
+                    if (
+                        fine_label in {"pickup", "van"}
+                        and fine_conf >= TRUCK_OVERRIDE_CONF
+                        and margin >= TRUCK_OVERRIDE_MARGIN
+                    ):
+                        label = fine_label
+                        confidence = fine_conf
+                    else:
+                        label = "truck"
+                        confidence = detection.detector_conf
+
+            if args.debug:
+                text = (
+                    f"{label} {confidence:.0%} | yolo={detection.coarse} "
+                    f"{detection.detector_conf:.0%} id={detection.track_id} "
+                    f"n={observations} m={margin:.0%}"
+                )
+            else:
+                text = f"{label} {confidence:.0%}"
+
+            draw_label(frame, detection, text)
 
         cleanup_tracks(track_states, frame_number, args.track_ttl)
 
         elapsed = max(time.perf_counter() - start, 1e-6)
-        fps = 1.0 / elapsed
-        fps_ema = fps if fps_ema == 0 else (0.9 * fps_ema + 0.1 * fps)
+        instant_fps = 1.0 / elapsed
+        fps_ema = instant_fps if fps_ema == 0.0 else (0.15 * instant_fps + 0.85 * fps_ema)
+
         cv2.putText(
             frame,
-            f"FPS: {fps_ema:.1f}",
+            f"FPS {fps_ema:.1f} | SPACE pausa | N frame | Q salir",
             (15, 30),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
+            0.62,
             (255, 255, 255),
             2,
             cv2.LINE_AA,
         )
 
         display_frame = frame.copy()
-        cv2.imshow("Vehicle type classifier", display_frame)
+        cv2.imshow("Vehicle type classifier", frame)
         key = cv2.waitKey(1) & 0xFF
+
         if key == ord("q"):
             break
         if key == ord(" "):

@@ -1,3 +1,4 @@
+import numpy as np
 import torch
 from sklearn.metrics import classification_report, confusion_matrix
 
@@ -12,6 +13,23 @@ def get_device():
     if torch.cuda.is_available():
         return torch.device("cuda")
     return torch.device("cpu")
+
+
+def print_top_confusions(matrix: np.ndarray, class_names: list[str], limit: int = 8):
+    pairs = []
+    for real_idx, real_name in enumerate(class_names):
+        for pred_idx, pred_name in enumerate(class_names):
+            if real_idx == pred_idx:
+                continue
+            count = int(matrix[real_idx, pred_idx])
+            if count > 0:
+                pairs.append((count, real_name, pred_name))
+
+    pairs.sort(reverse=True)
+    if pairs:
+        print("\nConfusiones principales:")
+        for count, real_name, pred_name in pairs[:limit]:
+            print(f"  {real_name:8s} -> {pred_name:8s}: {count}")
 
 
 def main():
@@ -48,8 +66,10 @@ def main():
         zero_division=0,
     ))
 
+    matrix = confusion_matrix(y_true, y_pred)
     print("Matriz de confusión (filas=real, columnas=predicción):")
-    print(confusion_matrix(y_true, y_pred))
+    print(matrix)
+    print_top_confusions(matrix, class_names)
 
 
 if __name__ == "__main__":
