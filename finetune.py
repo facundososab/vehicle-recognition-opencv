@@ -1,0 +1,224 @@
+import argparse
+import json
+import random
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+
+from config import (
+    BATCH_SIZE, EARLY_STOPPING_MIN_DELTA, EARLY_STOPPING_PATIENCE,
+    LABEL_SMOOTHING, WEIGHT_DECAY, SEED, PROCESSED_DIR, CUSTOM_DIR, MODEL_DIR,
+    FINETUNE_LR, FINETUNE_MAX_EPOCHS, FINETUNE_FREEZE_BACKBONE_EPOCHS, CUSTOM_WEIGHT
+)
+from data import make_loaders, make_combined_loaders
+from model import build_model
+
+def get_device() -> torch.device:
+    """Obtiene el dispositivo disponible (MPS, CUDA o CPU)."""
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+def set_seed(seed: int) -> None:
+    """Configura la semilla para reproducibilidad."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+def run_epoch(
+    model: nn.Module, 
+    loader: torch.utils.data.DataLoader, 
+    criterion: nn.Module, 
+    device: torch.device, 
+    optimizer: optim.Optimizer = None
+) -> Tuple[float, float]:
+    """Ejecuta una época de entrenamiento o validación."""
+    training = optimizer is not None
+    model.train(training)
+    total_loss = 0.0
+    correct = 0
+    total = 0
+    
+    context = torch.enable_grad() if training else torch.no_grad()
+    with context:
+        for images, labels in loader:
+            images = images.to(device)
+            labels = labels.to(device)
+            
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+                
+            logits = model(images)
+            loss = criterion(logits, labels)
+            
+            if training:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                optimizer.step()
+                
+            total_loss += loss.item() * images.size(0)
+            correct += (logits.argmax(dim=1) == labels).sum().item()
+            total += images.size(0)
+            
+    return total_loss / total, correct / total
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Script de fine-tuning para el modelo de reconocimiento de vehículos.")
+    parser.add_argument("--checkpoint", type=str, default=str(MODEL_DIR / "vehicle_classifier_best.pt"), help="Ruta al checkpoint del modelo entrenado.")
+    parser.add_argument("--lr", type=float, default=FINETUNE_LR, help="Tasa de aprendizaje para fine-tuning.")
+    parser.add_argument("--epochs", type=int, default=FINETUNE_MAX_EPOCHS, help="Número máximo de épocas.")
+    parser.add_argument("--freeze-backbone-epochs", type=int, default=FINETUNE_FREEZE_BACKBONE_EPOCHS, help="Épocas con el backbone congelado.")
+    parser.add_argument("--custom-weight", type=float, default=CUSTOM_WEIGHT, help="Peso para el dataset custom al combinar.")
+    parser.add_argument("--custom-only", action="store_true", help="Si se especifica, solo usa el dataset custom.")
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE, help="Tamaño de lote.")
+    args = parser.parse_args()
+
+    set_seed(SEED)
+    device = get_device()
+    print(f"Usando dispositivo: {device}")
+
+    # Cargar checkpoint
+    checkpoint_path = Path(args.checkpoint)
+    if not checkpoint_path.exists():
+        print(f"Error: No se encontró el checkpoint en {checkpoint_path}")
+        return
+
+    print(f"Cargando checkpoint desde {checkpoint_path}")
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    class_names = checkpoint.get('class_names', [])
+    num_classes = len(class_names)
+    
+    if num_classes == 0:
+        print("Error: No se encontraron clases en el checkpoint.")
+        return
+
+    print(f"Clases detectadas ({num_classes}): {class_names}")
+
+    # Cargar datasets
+    if args.custom_only:
+        print(f"Usando solo dataset custom desde {CUSTOM_DIR}")
+        train_ds, val_ds, test_ds, train_loader, val_loader, test_loader = make_loaders(CUSTOM_DIR, args.batch_size)
+    else:
+        print(f"Usando datasets combinados: {PROCESSED_DIR} y {CUSTOM_DIR} con peso custom={args.custom_weight}")
+        train_ds, val_ds, test_ds, train_loader, val_loader, test_loader = make_combined_loaders(
+            [PROCESSED_DIR, CUSTOM_DIR], 
+            args.batch_size, 
+            args.custom_weight
+        )
+
+    print(f"Tamaños de datasets - Train: {len(train_ds)}, Val: {len(val_ds)}, Test: {len(test_ds)}")
+
+    # Verificar que los nombres de las clases coincidan
+    if hasattr(train_ds, 'classes'):
+        ds_classes = train_ds.classes
+        if ds_classes != class_names:
+            print("Advertencia: Las clases del dataset no coinciden con las del checkpoint.")
+            print(f"Clases del dataset: {ds_classes}")
+            print(f"Clases del checkpoint: {class_names}")
+
+    # Construir modelo
+    model = build_model(num_classes=num_classes, pretrained=False)
+    model.load_state_dict(checkpoint['model_state_dict'])
+    model = model.to(device)
+
+    criterion = nn.CrossEntropyLoss(label_smoothing=LABEL_SMOOTHING)
+
+    history: list[dict] = []
+
+    best_val_loss = float('inf')
+    best_val_acc = 0.0
+    best_path = MODEL_DIR / "vehicle_classifier_finetuned.pt"
+    epochs_no_improve = 0
+
+    optimizer = None
+    scheduler = None
+
+    for epoch in range(1, args.epochs + 1):
+        # Lógica de congelamiento / descongelamiento
+        if epoch <= args.freeze_backbone_epochs:
+            if epoch == 1:
+                print(f"Congelando backbone por {args.freeze_backbone_epochs} épocas...")
+                for name, param in model.named_parameters():
+                    if not name.startswith("classifier"):
+                        param.requires_grad = False
+                    else:
+                        param.requires_grad = True
+                # Solo pasamos el clasificador al optimizador
+                optimizer = optim.AdamW(model.classifier.parameters(), lr=args.lr, weight_decay=WEIGHT_DECAY)
+                scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=2, min_lr=1e-7)
+        else:
+            if epoch == args.freeze_backbone_epochs + 1:
+                print("Descongelando el backbone para fine-tuning completo...")
+                for param in model.parameters():
+                    param.requires_grad = True
+                # Re-crear optimizador con todos los parámetros
+                optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=WEIGHT_DECAY)
+                scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=2, min_lr=1e-7)
+
+        print(f"\nÉpoca {epoch}/{args.epochs}")
+        print("-" * 20)
+        
+        train_loss, train_acc = run_epoch(model, train_loader, criterion, device, optimizer)
+        val_loss, val_acc = run_epoch(model, val_loader, criterion, device, None)
+
+        if scheduler is not None:
+            scheduler.step(val_loss)
+
+        lr = optimizer.param_groups[0]["lr"]
+        history.append({
+            "epoch": epoch,
+            "lr": lr,
+            "train_loss": train_loss,
+            "train_acc": train_acc,
+            "val_loss": val_loss,
+            "val_acc": val_acc,
+        })
+
+        improved = val_loss < (best_val_loss - EARLY_STOPPING_MIN_DELTA)
+        marker = ""
+
+        if improved:
+            best_val_loss = val_loss
+            best_val_acc = val_acc
+            epochs_no_improve = 0
+            torch.save({
+                'model_state_dict': model.state_dict(),
+                'class_names': class_names,
+                'val_loss': val_loss,
+                'val_acc': val_acc,
+                'epoch': epoch,
+            }, best_path)
+            marker = "  <-- mejor val_loss"
+        else:
+            epochs_no_improve += 1
+
+        print(
+            f"Epoch {epoch:02d}/{args.epochs} | "
+            f"lr {lr:.2e} | "
+            f"train loss {train_loss:.4f} acc {train_acc:.2%} | "
+            f"val loss {val_loss:.4f} acc {val_acc:.2%}{marker}"
+        )
+
+        if epochs_no_improve >= EARLY_STOPPING_PATIENCE:
+            print(
+                f"Early stopping: {EARLY_STOPPING_PATIENCE} épocas sin "
+                "mejora suficiente de val_loss."
+            )
+            break
+
+    hist_path = MODEL_DIR / "history_finetune.json"
+    with open(hist_path, "w", encoding="utf-8") as f:
+        json.dump(history, f, indent=2)
+
+    print(f"\nMejor modelo: {best_path}")
+    print(f"Mejor val_loss: {best_val_loss:.4f}")
+    print(f"Validation accuracy en ese checkpoint: {best_val_acc:.2%}")
+    print(f"Historial guardado en: {hist_path}")
+
+if __name__ == '__main__':
+    main()

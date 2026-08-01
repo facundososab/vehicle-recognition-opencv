@@ -1,3 +1,6 @@
+import argparse
+from pathlib import Path
+
 import numpy as np
 import torch
 from sklearn.metrics import classification_report, confusion_matrix
@@ -33,15 +36,40 @@ def print_top_confusions(matrix: np.ndarray, class_names: list[str], limit: int 
 
 
 def main():
-    checkpoint_path = MODEL_DIR / "vehicle_classifier_best.pt"
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    parser = argparse.ArgumentParser(
+        description="Evalúa un checkpoint sobre un dataset de test.",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=MODEL_DIR / "vehicle_classifier_best.pt",
+        help="Ruta al checkpoint .pt a evaluar.",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=PROCESSED_DIR,
+        help="Directorio con train/val/test. Default: data/processed.",
+    )
+    args = parser.parse_args()
+
+    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     class_names = checkpoint["class_names"]
 
-    _, _, test_ds, _, _, test_loader = make_loaders(PROCESSED_DIR)
+    print(f"Checkpoint: {args.checkpoint}")
+    print(f"Dataset:    {args.data_dir}")
+    if "epoch" in checkpoint:
+        print(f"Época del checkpoint: {checkpoint['epoch']}")
+    if "val_acc" in checkpoint:
+        print(f"Val accuracy del checkpoint: {checkpoint['val_acc']:.2%}")
+
+    _, _, test_ds, _, _, test_loader = make_loaders(args.data_dir)
     if test_ds.classes != class_names:
         raise RuntimeError(
             f"Clases del checkpoint {class_names} != clases del test {test_ds.classes}"
         )
+
+    print(f"Imágenes de test: {len(test_ds)}")
 
     device = get_device()
     model = build_model(len(class_names), pretrained=False)
@@ -74,3 +102,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

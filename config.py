@@ -5,6 +5,7 @@ DATA_DIR = ROOT / "data"
 RAW_DIR = DATA_DIR / "raw"
 PROCESSED_DIR = DATA_DIR / "processed"
 CUSTOM_DIR = DATA_DIR / "custom"
+CUSTOM_RAW_DIR = DATA_DIR / "custom_raw"
 MODEL_DIR = ROOT / "models"
 
 IMG_SIZE = 224
@@ -49,3 +50,14 @@ VIDEO_MIN_CROP_SIZE = 40
 # pickup/van cuando la evidencia es muy fuerte.
 TRUCK_OVERRIDE_CONF = 0.82
 TRUCK_OVERRIDE_MARGIN = 0.25
+
+# Fine-tuning.
+FINETUNE_LR = 5e-5
+FINETUNE_MAX_EPOCHS = 15
+FINETUNE_FREEZE_BACKBONE_EPOCHS = 2
+CUSTOM_WEIGHT = 2.0
+
+# Extracción de crops desde video.
+EXTRACT_MAX_PER_TRACK = 6
+EXTRACT_MIN_FRAME_GAP = 5
+EXTRACT_MIN_HIST_DIST = 0.3
