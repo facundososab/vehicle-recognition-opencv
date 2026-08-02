@@ -187,6 +187,40 @@ Controles:
 La inferencia fina se ejecuta en batch para todos los `car/truck` del frame, en
 vez de hacer una llamada ONNX por vehículo.
 
+## 8. Evaluar crops reales
+
+El pipeline de video clasifica en dos niveles:
+
+- **Coarse (detector)**: los crops con lado menor entre `VIDEO_MIN_CROP_SIZE` y
+  `VIDEO_CLASSIFY_MIN_SIZE` se etiquetan directo con lo que dijo YOLO
+  (`car`/`truck`), sin pasar por EfficientNet. Esto evita pedirle al
+  clasificador fino que adivine sobre recortes minúsculos.
+- **Fine (EfficientNet)**: solo los crops con lado menor `>= VIDEO_CLASSIFY_MIN_SIZE`
+  se clasifican con el ONNX. Invariante: `VIDEO_CLASSIFY_MIN_SIZE > VIDEO_MIN_CROP_SIZE`.
+  Seteando `VIDEO_CLASSIFY_MIN_SIZE = 0` se vuelve al comportamiento anterior
+  (todo pasa por fine).
+
+Para medir la calidad de las predicciones del pipeline sobre recortes reales
+(sin andar a mano con el video):
+
+```bash
+python evaluate_realtime_crops.py --data-dir ./data/crops_reales
+```
+
+- `--data-dir` debe contener subcarpetas por clase (`car/`, `truck/`, `suv/`,
+  `van/`, `pickup/`) con los `.jpg` recortados de tu escenario.
+- Reporta distribución por tier (coarse vs fine), matriz de confusión,
+  classification report, histogramas de confianza/margen y barrrido de umbrales.
+- `--before` / `--after` comparan configuraciones distintas de umbrales
+  (`--conf-a` / `--conf-b`, `--margin-a` / `--margin-b`, `--early-a` /
+  `--early-b`) para validar un cambio antes de aplicarlo.
+- `--sweep` barre combinaciones de confianza × margen y muestra la tasa de
+  aceptación temprana.
+
+Los umbrales actuales (`VIDEO_CLASSIFIER_CONF`, `VIDEO_CLASS_MARGIN`,
+`VIDEO_EARLY_CONF`) todavía no están ajustados con datos etiquetados reales:
+no los tomes como definitivos hasta correr la evaluación con un set etiquetado.
+
 ## Qué hacer si sigue fallando desde atrás
 
 Este dataset es liviano y sirve para enseñar explícitamente SUV vs car vs pickup

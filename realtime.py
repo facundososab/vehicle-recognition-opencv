@@ -2,6 +2,7 @@ import argparse
 import json
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -16,6 +17,7 @@ from config import (
     TRUCK_OVERRIDE_CONF,
     TRUCK_OVERRIDE_MARGIN,
     VIDEO_CLASSIFIER_CONF,
+    VIDEO_CLASSIFY_MIN_SIZE,
     VIDEO_CLASS_MARGIN,
     VIDEO_CROP_PADDING,
     VIDEO_DETECTOR_CONF,
@@ -40,6 +42,7 @@ class Detection:
     coarse: str
     detector_conf: float
     track_id: int
+    tier: str = "fine"
 
 
 @dataclass
@@ -58,7 +61,7 @@ def softmax(x: np.ndarray) -> np.ndarray:
 def preprocess_crop(crop_bgr: np.ndarray) -> np.ndarray:
     h, w = crop_bgr.shape[:2]
     img = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
-    # OJO: cv2 y torchvision NO coinciden bit a bit (INTER_AREA/INTER_LINEAR != bilinear de Pillow + antialias). Acá replicamos SOLO la GEOMETRÍA de eval_transform: escala lado menor + center crop. No "arreglar" para lograr paridad exacta de píxel.
+    # OJO: cv2 y torchvision NO coinciden bit a bit (INTER_AREA/INTER_CUBIC != bilinear de Pillow + antialias). Acá replicamos SOLO la GEOMETRÍA de eval_transform: escala lado menor + center crop. No "arreglar" para lograr paridad exacta de píxel. Interpolación: downscale (scale < 1) -> INTER_AREA; upscale (scale > 1) -> INTER_CUBIC (más nítido a 5-6x).
     scale = IMG_SIZE / min(h, w)
     # OJO: round() en AMBOS ejes es OBLIGATORIO. int() es un bug latente de
     # underflow: para h=4105 el lado escalado da 259.9999... -> int()=259 < 260
@@ -68,7 +71,7 @@ def preprocess_crop(crop_bgr: np.ndarray) -> np.ndarray:
     if scale < 1.0:
         img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
     else:
-        img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+        img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
     y0 = (new_h - IMG_SIZE) // 2
     x0 = (new_w - IMG_SIZE) // 2
     img = img[y0:y0 + IMG_SIZE, x0:x0 + IMG_SIZE]
@@ -79,9 +82,9 @@ def preprocess_crop(crop_bgr: np.ndarray) -> np.ndarray:
     return np.transpose(img, (2, 0, 1))
 
 
-def load_classifier():
-    onnx_path = MODEL_DIR / "vehicle_classifier.onnx"
-    classes_path = MODEL_DIR / "classes.json"
+def load_classifier(onnx_path: Path | None = None, classes_path: Path | None = None):
+    onnx_path = onnx_path or MODEL_DIR / "vehicle_classifier.onnx"
+    classes_path = classes_path or MODEL_DIR / "classes.json"
 
     if not onnx_path.exists() or not classes_path.exists():
         raise FileNotFoundError(
@@ -121,6 +124,23 @@ def expand_box(x1, y1, x2, y2, frame_width, frame_height, padding):
         min(frame_width, x2 + pad_x),
         min(frame_height, y2 + pad_y),
     )
+
+
+def classify_tier(
+    min_side: int,
+    min_crop_size: int = VIDEO_MIN_CROP_SIZE,
+    classify_min_size: int = VIDEO_CLASSIFY_MIN_SIZE,
+) -> str:
+    """Nivel de la detección según el lado menor del crop expandido.
+    "drop" | "coarse" | "fine". classify_min_size <= min_crop_size
+    se interpreta como "sin floor de clasificación" (rollback: todo fine)."""
+    if classify_min_size <= min_crop_size:        # config rota o 0 -> rollback
+        return "drop" if min_side < min_crop_size else "fine"
+    if min_side < min_crop_size:
+        return "drop"
+    if min_side < classify_min_size:
+        return "coarse"
+    return "fine"
 
 
 def update_track(states, track_id, probs, frame_number, alpha):
@@ -193,6 +213,7 @@ def main():
     parser.add_argument("--track-ttl", type=int, default=VIDEO_TRACK_TTL)
     parser.add_argument("--crop-padding", type=float, default=VIDEO_CROP_PADDING)
     parser.add_argument("--min-crop-size", type=int, default=VIDEO_MIN_CROP_SIZE)
+    parser.add_argument("--classify-min-size", type=int, default=VIDEO_CLASSIFY_MIN_SIZE)
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
@@ -273,7 +294,9 @@ def main():
                     x1, y1, x2, y2, frame_w, frame_h, args.crop_padding
                 )
 
-                if x2 - x1 < args.min_crop_size or y2 - y1 < args.min_crop_size:
+                min_side = min(x2 - x1, y2 - y1)
+                tier = classify_tier(min_side, args.min_crop_size, args.classify_min_size)
+                if tier == "drop":
                     continue
 
                 if boxes.id is not None:
@@ -282,13 +305,14 @@ def main():
                     track_id = -(index + 1)
 
                 detections.append(
-                    Detection(x1, y1, x2, y2, coarse, detector_conf, track_id)
+                    Detection(x1, y1, x2, y2, coarse, detector_conf, track_id, tier=tier)
                 )
 
-        # Bus/moto salen directo. Car y truck pasan por el clasificador fino.
+        # Bus/moto salen directo. Car y truck pasan por el clasificador fino
+        # SOLO si la detección está en el tier "fine" (>= floor de clasificación).
         fine_indices = [
             i for i, detection in enumerate(detections)
-            if detection.coarse in {"car", "truck"}
+            if detection.coarse in {"car", "truck"} and detection.tier == "fine"
         ]
         fine_probs: dict[int, np.ndarray] = {}
 
@@ -313,6 +337,13 @@ def main():
         for index, detection in enumerate(detections):
             if detection.coarse in DIRECT_YOLO:
                 label = detection.coarse
+                confidence = detection.detector_conf
+                margin = 1.0
+                observations = 1
+            elif detection.tier == "coarse":
+                # Fallback coarse: el label del detector, sin clasificador fino.
+                # Sin EMA, sin early gate, sin min-track-frames: se dibuja ya.
+                label = "truck" if detection.coarse == "truck" else "car"
                 confidence = detection.detector_conf
                 margin = 1.0
                 observations = 1

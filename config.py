@@ -45,6 +45,8 @@ VIDEO_EARLY_CONF = 0.85             # subido de 0.80 → más exigente para clas
 VIDEO_TRACK_TTL = 60
 VIDEO_CROP_PADDING = 0.06
 VIDEO_MIN_CROP_SIZE = 40
+VIDEO_CLASSIFY_MIN_SIZE = 80        # NUEVO: floor de clasificación fina (lado menor, px).
+                                  # Invariante: > VIDEO_MIN_CROP_SIZE. 0 => rollback (todo fine).
 
 # Si YOLO dice truck, solo permitimos que EfficientNet lo corrija a
 # pickup/van cuando la evidencia es muy fuerte.
