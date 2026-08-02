@@ -43,44 +43,39 @@ def compute_class_weights(dataset, num_classes: int, device: torch.device) -> to
     weights = counts.sum() / (num_classes * counts.clamp(min=1))
     return weights.to(device)
 
-def run_epoch(
+def run_train_epoch(
     model: nn.Module,
     loader: torch.utils.data.DataLoader,
     criterion: nn.Module,
     device: torch.device,
-    optimizer: optim.Optimizer = None
+    optimizer: optim.Optimizer,
 ) -> Tuple[float, float]:
-    """Ejecuta una época de entrenamiento o validación."""
-    training = optimizer is not None
-    model.train(training)
+    """Entrenamiento con soporte para labels suaves (Mixup)."""
+    model.train()
     total_loss = 0.0
     correct = 0
     total = 0
 
-    context = torch.enable_grad() if training else torch.no_grad()
-    with context:
+    with torch.enable_grad():
         for images, labels in loader:
             images = images.to(device)
             labels = labels.to(device)
-
-            if training:
-                optimizer.zero_grad(set_to_none=True)
+            optimizer.zero_grad(set_to_none=True)
 
             logits = model(images)
             loss = criterion(logits, labels)
-
-            if training:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
 
             total_loss += loss.item() * images.size(0)
-            correct += (logits.argmax(dim=1) == labels).sum().item()
+            hard_labels = labels.argmax(dim=1) if labels.dim() == 2 else labels
+            correct += (logits.argmax(dim=1) == hard_labels).sum().item()
             total += images.size(0)
 
     return total_loss / total, correct / total
 
-def run_epoch_with_per_class(
+def run_val_epoch(
     model: nn.Module,
     loader: torch.utils.data.DataLoader,
     criterion: nn.Module,
@@ -99,6 +94,8 @@ def run_epoch_with_per_class(
         for images, labels in loader:
             images = images.to(device)
             labels = labels.to(device)
+            if labels.dim() == 2:
+                labels = labels.argmax(dim=1)
             logits = model(images)
             loss = criterion(logits, labels)
             total_loss += loss.item() * images.size(0)
@@ -125,6 +122,7 @@ def main() -> None:
     parser.add_argument("--custom-weight", type=float, default=CUSTOM_WEIGHT, help="Peso para el dataset custom al combinar.")
     parser.add_argument("--custom-only", action="store_true", help="Si se especifica, solo usa el dataset custom.")
     parser.add_argument("--batch-size", type=int, default=BATCH_SIZE, help="Tamaño de lote.")
+    parser.add_argument("--mixup-alpha", type=float, default=0.3, help="Alpha para Mixup (0=desactivado).")
     args = parser.parse_args()
 
     set_seed(SEED)
@@ -151,13 +149,16 @@ def main() -> None:
     # Cargar datasets
     if args.custom_only:
         print(f"Usando solo dataset custom desde {CUSTOM_DIR}")
-        train_ds, val_ds, test_ds, train_loader, val_loader, test_loader = make_loaders(CUSTOM_DIR, args.batch_size)
+        train_ds, val_ds, test_ds, train_loader, val_loader, test_loader = make_loaders(
+            CUSTOM_DIR, args.batch_size, mixup_alpha=args.mixup_alpha
+        )
     else:
         print(f"Usando datasets combinados: {PROCESSED_DIR} y {CUSTOM_DIR} con peso custom={args.custom_weight}")
         train_ds, val_ds, test_ds, train_loader, val_loader, test_loader = make_combined_loaders(
-            [PROCESSED_DIR, CUSTOM_DIR], 
-            args.batch_size, 
-            args.custom_weight
+            [PROCESSED_DIR, CUSTOM_DIR],
+            args.batch_size,
+            args.custom_weight,
+            mixup_alpha=args.mixup_alpha,
         )
 
     print(f"Tamaños de datasets - Train: {len(train_ds)}, Val: {len(val_ds)}, Test: {len(test_ds)}")
@@ -219,8 +220,8 @@ def main() -> None:
         print(f"\nÉpoca {epoch}/{args.epochs}")
         print("-" * 20)
         
-        train_loss, train_acc = run_epoch(model, train_loader, criterion, device, optimizer)
-        val_loss, val_acc, per_class_acc = run_epoch_with_per_class(
+        train_loss, train_acc = run_train_epoch(model, train_loader, criterion, device, optimizer)
+        val_loss, val_acc, per_class_acc = run_val_epoch(
             model, val_loader, criterion, device, num_classes
         )
 

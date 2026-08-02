@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import numpy as np
+import torch
 from torch.utils.data import ConcatDataset, DataLoader, WeightedRandomSampler
 from torchvision import transforms
 from torchvision.datasets import ImageFolder
@@ -11,18 +13,17 @@ def train_transform():
     return transforms.Compose([
         # Recorte más agresivo: simula ver el vehículo parcialmente (ocluido,
         # cortado por bordes del frame) como pasa en video CCTV real.
-        transforms.RandomResizedCrop(
-            IMG_SIZE,
-            scale=(0.60, 1.0),      # antes (0.78, 1.0)
-            ratio=(0.75, 1.33),     # antes (0.85, 1.15) — más variación de relación de aspecto
-        ),
+        # IMPORTANTE: primero resize preservando aspecto, luego crop aleatorio.
+        # Así el modelo entrena mayormente con proporciones reales del vehículo.
+        transforms.Resize(int(IMG_SIZE * 1.15)),  # escala lado menor, preserva ratio
+        transforms.RandomCrop(IMG_SIZE),           # recorte aleatorio sin deformar
         transforms.RandomHorizontalFlip(p=0.5),
         # Más deformación de perspectiva para simular ángulo de cámara elevada.
         transforms.RandomPerspective(
-            distortion_scale=0.30,  # antes 0.12
-            p=0.40,                 # antes 0.25
+            distortion_scale=0.30,
+            p=0.40,
         ),
-        transforms.RandomRotation(12),  # antes 5
+        transforms.RandomRotation(12),
         transforms.RandomApply([
             transforms.ColorJitter(
                 brightness=0.30,
@@ -34,30 +35,69 @@ def train_transform():
         # Simula motion blur y baja resolución de cámaras CCTV.
         transforms.RandomApply([
             transforms.GaussianBlur(kernel_size=5, sigma=(0.1, 2.5)),
-        ], p=0.40),                 # antes 0.25
+        ], p=0.40),
         # Sharpness aleatoria: algunas cámaras sobre-afilan la imagen.
         transforms.RandomAdjustSharpness(sharpness_factor=2, p=0.15),
         transforms.RandomAutocontrast(p=0.15),
         transforms.ToTensor(),
         transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
-        # Más erasing: simula partes del vehículo ocluidas por otros objetos.
+        # Erasing: simula partes del vehículo ocluidas por otros objetos.
         transforms.RandomErasing(
-            p=0.35,                 # antes 0.20
-            scale=(0.02, 0.15),     # antes (0.02, 0.10)
+            p=0.35,
+            scale=(0.02, 0.15),
             ratio=(0.3, 3.3),
         ),
     ])
 
 
 def eval_transform():
+    """Transforma para validación/test preservando las proporciones del vehículo.
+
+    IMPORTANTE: NO usar Resize((H, W)) — eso aplasta/estira y destruye la info
+    de proporción (alto/ancho) que es la feature clave para distinguir car, SUV
+    y pickup. En cambio: escalar el lado menor y recortar el centro.
+    """
     return transforms.Compose([
-        transforms.Resize((IMG_SIZE, IMG_SIZE)),
+        transforms.Resize(IMG_SIZE),       # escala el lado menor a IMG_SIZE, preserva ratio
+        transforms.CenterCrop(IMG_SIZE),   # recorta el centro sin deformar proporciones
         transforms.ToTensor(),
         transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
     ])
 
 
-def make_loaders(base_dir: Path, batch_size: int = BATCH_SIZE):
+def mixup_collate(alpha: float = 0.3):
+    """Devuelve una función collate con Mixup para el DataLoader de training.
+
+    Mixup mezcla pares aleatorios de imágenes y sus etiquetas con un coeficiente
+    λ ~ Beta(alpha, alpha). Esto suaviza las fronteras entre clases ambiguas
+    (car ↔ SUV, car ↔ pickup) y mejora la calibración de confianza del modelo.
+
+    Las etiquetas resultantes son vectores suaves (soft labels), por lo que el
+    criterio debe ser CrossEntropyLoss que acepta distribuciones de probabilidad
+    (no índices enteros) — PyTorch ≥ 2.0 lo soporta nativamente.
+    """
+    def collate_fn(batch):
+        images, labels = zip(*batch)
+        images = torch.stack(images)
+        labels = torch.tensor(labels, dtype=torch.long)
+        num_classes = int(labels.max().item()) + 1  # se actualiza en cada batch
+
+        # Convertir labels a one-hot para la mezcla
+        labels_oh = torch.zeros(len(labels), num_classes)
+        labels_oh.scatter_(1, labels.unsqueeze(1), 1.0)
+
+        lam = float(np.random.beta(alpha, alpha))
+        idx = torch.randperm(len(images))
+
+        mixed_images = lam * images + (1 - lam) * images[idx]
+        mixed_labels = lam * labels_oh + (1 - lam) * labels_oh[idx]
+
+        return mixed_images, mixed_labels
+
+    return collate_fn
+
+
+def make_loaders(base_dir: Path, batch_size: int = BATCH_SIZE, mixup_alpha: float = 0.0):
     train_ds = ImageFolder(base_dir / "train", transform=train_transform())
     val_ds = ImageFolder(base_dir / "val", transform=eval_transform())
     test_ds = ImageFolder(base_dir / "test", transform=eval_transform())
@@ -70,7 +110,11 @@ def make_loaders(base_dir: Path, batch_size: int = BATCH_SIZE):
         num_workers=2,
         persistent_workers=False,
     )
-    train_loader = DataLoader(train_ds, shuffle=True, **common)
+    # Mixup solo en train. Val y test usan collate estándar.
+    train_collate = mixup_collate(mixup_alpha) if mixup_alpha > 0 else None
+    train_loader = DataLoader(
+        train_ds, shuffle=True, collate_fn=train_collate, **common
+    )
     val_loader = DataLoader(val_ds, shuffle=False, **common)
     test_loader = DataLoader(test_ds, shuffle=False, **common)
 
@@ -81,6 +125,7 @@ def make_combined_loaders(
     base_dirs: list[Path],
     batch_size: int = BATCH_SIZE,
     custom_weight: float = 1.0,
+    mixup_alpha: float = 0.0,
 ):
     """Combina datasets de múltiples directorios con oversampling opcional.
 
@@ -142,19 +187,21 @@ def make_combined_loaders(
     combined_val = ConcatDataset(val_datasets)
     combined_test = ConcatDataset(test_datasets)
 
-    import torch
     sampler = WeightedRandomSampler(
         weights=sample_weights,
         num_samples=len(sample_weights),
         replacement=True,
     )
 
+    train_collate = mixup_collate(mixup_alpha) if mixup_alpha > 0 else None
     common = dict(
         batch_size=batch_size,
         num_workers=2,
         persistent_workers=False,
     )
-    train_loader = DataLoader(combined_train, sampler=sampler, **common)
+    train_loader = DataLoader(
+        combined_train, sampler=sampler, collate_fn=train_collate, **common
+    )
     val_loader = DataLoader(combined_val, shuffle=False, **common)
     test_loader = DataLoader(combined_test, shuffle=False, **common)
 
@@ -171,4 +218,3 @@ def make_combined_loaders(
         val_loader,
         test_loader,
     )
-

@@ -5,7 +5,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader
 
 from config import (
     BATCH_SIZE,
@@ -21,6 +20,11 @@ from config import (
 )
 from data import make_loaders
 from model import build_model
+
+# Mixup alpha: 0.3 es un valor conservador que suaviza fronteras car/SUV/pickup
+# sin degradar la precisión en ejemplos fáciles. Valores más altos (0.4–0.5)
+# aumentan la regularización pero pueden ralentizar la convergencia.
+MIXUP_ALPHA = 0.3
 
 
 def get_device():
@@ -53,46 +57,54 @@ def compute_class_weights(dataset, num_classes: int, device: torch.device) -> to
     return weights.to(device)
 
 
-def run_epoch(model, loader, criterion, device, optimizer=None):
-    training = optimizer is not None
-    model.train(training)
+def run_train_epoch(model, loader, criterion, device, optimizer):
+    """Época de entrenamiento con soporte para labels suaves (Mixup).
 
+    Cuando Mixup está activo, los labels son tensores flotantes (distribuciones
+    de probabilidad) en vez de índices enteros. CrossEntropyLoss de PyTorch ≥ 2.0
+    acepta ambos formatos automáticamente.
+
+    La accuracy reportada durante training con Mixup es aproximada (se usa
+    argmax del label mezclado como ground truth), pero el val_acc sí es exacto
+    porque val/test nunca usan Mixup.
+    """
+    model.train()
     total_loss = 0.0
     correct = 0
     total = 0
 
-    context = torch.enable_grad() if training else torch.no_grad()
-    with context:
+    with torch.enable_grad():
         for images, labels in loader:
             images = images.to(device)
             labels = labels.to(device)
-
-            if training:
-                optimizer.zero_grad(set_to_none=True)
+            optimizer.zero_grad(set_to_none=True)
 
             logits = model(images)
             loss = criterion(logits, labels)
-
-            if training:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
 
             total_loss += loss.item() * images.size(0)
-            correct += (logits.argmax(dim=1) == labels).sum().item()
+
+            # Para accuracy: si labels es 2D (Mixup) usamos argmax como proxy
+            if labels.dim() == 2:
+                hard_labels = labels.argmax(dim=1)
+            else:
+                hard_labels = labels
+            correct += (logits.argmax(dim=1) == hard_labels).sum().item()
             total += images.size(0)
 
     return total_loss / total, correct / total
 
 
-def run_epoch_with_per_class(model, loader, criterion, device, num_classes: int):
-    """Corre una época de validación y devuelve accuracy por clase.
+def run_val_epoch(model, loader, criterion, device, num_classes: int):
+    """Época de validación con accuracy total y por clase.
 
-    Útil para detectar qué clase específica está siendo confundida con van
-    o entre sí, sin tener que correr evaluate.py completo cada época.
+    Val/test nunca usan Mixup — las labels siempre son índices enteros,
+    y la accuracy es exacta y comparable entre runs.
     """
     model.eval()
-
     total_loss = 0.0
     correct = 0
     total = 0
@@ -105,8 +117,11 @@ def run_epoch_with_per_class(model, loader, criterion, device, num_classes: int)
             labels = labels.to(device)
 
             logits = model(images)
-            loss = criterion(logits, labels)
+            # Val nunca tiene labels 2D, pero convertimos por seguridad
+            if labels.dim() == 2:
+                labels = labels.argmax(dim=1)
 
+            loss = criterion(logits, labels)
             total_loss += loss.item() * images.size(0)
             preds = logits.argmax(dim=1)
             correct += (preds == labels).sum().item()
@@ -131,6 +146,7 @@ def main():
     train_ds, val_ds, _, train_loader, val_loader, _ = make_loaders(
         PROCESSED_DIR,
         batch_size=BATCH_SIZE,
+        mixup_alpha=MIXUP_ALPHA,
     )
     class_names = train_ds.classes
     num_classes = len(class_names)
@@ -139,6 +155,7 @@ def main():
     print(f"Device: {device}")
     print(f"Clases ({num_classes}): {class_names}")
     print(f"Train: {len(train_ds)} | Val: {len(val_ds)}")
+    print(f"Mixup alpha: {MIXUP_ALPHA}")
 
     model = build_model(num_classes, pretrained=True).to(device)
 
@@ -147,6 +164,9 @@ def main():
     class_weights = compute_class_weights(train_ds, num_classes, device)
     print(f"Class weights: { {name: f'{w:.3f}' for name, w in zip(class_names, class_weights.cpu())} }")
 
+    # IMPORTANTE: cuando se usa Mixup, las labels son distribuciones suaves.
+    # CrossEntropyLoss de PyTorch ≥ 2.0 acepta tanto índices (int) como
+    # distribuciones (float tensor), así que funciona con y sin Mixup.
     criterion = nn.CrossEntropyLoss(
         weight=class_weights,
         label_smoothing=LABEL_SMOOTHING,
@@ -171,17 +191,18 @@ def main():
     history = []
 
     for epoch in range(1, MAX_EPOCHS + 1):
-        train_loss, train_acc = run_epoch(
+        train_loss, train_acc = run_train_epoch(
             model, train_loader, criterion, device, optimizer
         )
-        val_loss, val_acc, per_class_acc = run_epoch_with_per_class(
+        val_loss, val_acc, per_class_acc = run_val_epoch(
             model, val_loader, criterion, device, num_classes
         )
         scheduler.step(val_loss)
 
         lr = optimizer.param_groups[0]["lr"]
 
-        # Log de accuracy por clase para detectar bias por van u otras clases.
+        # Log de accuracy por clase: permite detectar bias (van, suv, etc.)
+        # sin tener que correr evaluate.py después de cada época.
         per_class_str = " | ".join(
             f"{class_names[c]} {per_class_acc[c]:.0%}"
             for c in range(num_classes)

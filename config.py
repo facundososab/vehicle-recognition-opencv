@@ -8,7 +8,7 @@ CUSTOM_DIR = DATA_DIR / "custom"
 CUSTOM_RAW_DIR = DATA_DIR / "custom_raw"
 MODEL_DIR = ROOT / "models"
 
-IMG_SIZE = 224
+IMG_SIZE = 260  # resolución nativa de EfficientNet-B2 (antes 224 para B0)
 BATCH_SIZE = 16
 MAX_EPOCHS = 25
 LEARNING_RATE = 2e-4
