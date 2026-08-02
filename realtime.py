@@ -56,8 +56,22 @@ def softmax(x: np.ndarray) -> np.ndarray:
 
 
 def preprocess_crop(crop_bgr: np.ndarray) -> np.ndarray:
+    h, w = crop_bgr.shape[:2]
     img = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
-    img = cv2.resize(img, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
+    # OJO: cv2 y torchvision NO coinciden bit a bit (INTER_AREA/INTER_LINEAR != bilinear de Pillow + antialias). Acá replicamos SOLO la GEOMETRÍA de eval_transform: escala lado menor + center crop. No "arreglar" para lograr paridad exacta de píxel.
+    scale = IMG_SIZE / min(h, w)
+    # OJO: round() en AMBOS ejes es OBLIGATORIO. int() es un bug latente de
+    # underflow: para h=4105 el lado escalado da 259.9999... -> int()=259 < 260
+    # -> y0=-1 -> crop silenciosamente corrupto. No "optimizar".
+    new_w = round(w * scale)
+    new_h = round(h * scale)
+    if scale < 1.0:
+        img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    else:
+        img = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    y0 = (new_h - IMG_SIZE) // 2
+    x0 = (new_w - IMG_SIZE) // 2
+    img = img[y0:y0 + IMG_SIZE, x0:x0 + IMG_SIZE]
     img = img.astype(np.float32) / 255.0
     mean = np.asarray(IMAGENET_MEAN, dtype=np.float32)
     std = np.asarray(IMAGENET_STD, dtype=np.float32)

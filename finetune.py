@@ -14,7 +14,7 @@ from config import (
     LABEL_SMOOTHING, WEIGHT_DECAY, SEED, PROCESSED_DIR, CUSTOM_DIR, MODEL_DIR,
     FINETUNE_LR, FINETUNE_MAX_EPOCHS, FINETUNE_FREEZE_BACKBONE_EPOCHS, CUSTOM_WEIGHT
 )
-from data import make_loaders, make_combined_loaders
+from data import CUSTOM_PREP_HINT, ensure_dataset_ready, make_loaders, make_combined_loaders
 from model import build_model
 
 def get_device() -> torch.device:
@@ -149,11 +149,16 @@ def main() -> None:
     # Cargar datasets
     if args.custom_only:
         print(f"Usando solo dataset custom desde {CUSTOM_DIR}")
+        # Pre-flight con hint del pipeline custom (prepare_custom.py genera data/custom).
+        ensure_dataset_ready(CUSTOM_DIR, hint=CUSTOM_PREP_HINT)
         train_ds, val_ds, test_ds, train_loader, val_loader, test_loader = make_loaders(
             CUSTOM_DIR, args.batch_size, mixup_alpha=args.mixup_alpha
         )
     else:
         print(f"Usando datasets combinados: {PROCESSED_DIR} y {CUSTOM_DIR} con peso custom={args.custom_weight}")
+        # Pre-flight SOLO de PROCESSED_DIR: CUSTOM_DIR es opcional y conserva
+        # el comportamiento AVISO-skip existente en make_combined_loaders.
+        ensure_dataset_ready(PROCESSED_DIR)
         train_ds, val_ds, test_ds, train_loader, val_loader, test_loader = make_combined_loaders(
             [PROCESSED_DIR, CUSTOM_DIR],
             args.batch_size,

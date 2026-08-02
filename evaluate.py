@@ -4,9 +4,11 @@ from pathlib import Path
 import numpy as np
 import torch
 from sklearn.metrics import classification_report, confusion_matrix
+from torch.utils.data import DataLoader
+from torchvision.datasets import ImageFolder
 
-from config import MODEL_DIR, PROCESSED_DIR
-from data import make_loaders
+from config import BATCH_SIZE, MODEL_DIR, PROCESSED_DIR
+from data import ensure_dataset_ready, eval_transform
 from model import build_model
 
 
@@ -63,7 +65,20 @@ def main():
     if "val_acc" in checkpoint:
         print(f"Val accuracy del checkpoint: {checkpoint['val_acc']:.2%}")
 
-    _, _, test_ds, _, _, test_loader = make_loaders(args.data_dir)
+    # Loader directo SOLO de test: hace falta evaluación con únicamente el
+    # split test presente (AC2). No usamos make_loaders porque construye
+    # ImageFolder de train/val/test y torchvision 0.28 lanza FileNotFoundError
+    # [WinError 3] si falta train/val, aun con allow_empty=True. Los parámetros
+    # replican exactamente los del test_loader de make_loaders.
+    ensure_dataset_ready(args.data_dir, splits=("test",))
+    test_ds = ImageFolder(args.data_dir / "test", transform=eval_transform())
+    test_loader = DataLoader(
+        test_ds,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        num_workers=2,
+        persistent_workers=False,
+    )
     if test_ds.classes != class_names:
         raise RuntimeError(
             f"Clases del checkpoint {class_names} != clases del test {test_ds.classes}"

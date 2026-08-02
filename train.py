@@ -18,7 +18,7 @@ from config import (
     SEED,
     WEIGHT_DECAY,
 )
-from data import make_loaders
+from data import ensure_dataset_ready, make_loaders
 from model import build_model
 
 # Mixup alpha: 0.3 es un valor conservador que suaviza fronteras car/SUV/pickup
@@ -29,9 +29,13 @@ MIXUP_ALPHA = 0.3
 
 def get_device():
     if torch.backends.mps.is_available():
+        print("MPS (Apple Silicon) disponible, usando GPU.")
         return torch.device("mps")
     if torch.cuda.is_available():
+        print("CUDA disponible, usando GPU.")
+        print(f"GPU: {torch.cuda.get_device_name(torch.cuda.current_device())}")
         return torch.device("cuda")
+    print("No hay GPU disponible, usando CPU.")
     return torch.device("cpu")
 
 
@@ -142,6 +146,11 @@ def run_val_epoch(model, loader, criterion, device, num_classes: int):
 def main():
     set_seed(SEED)
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Pre-flight: verifica que data/processed tenga train/val/test con
+    # imágenes ANTES de construir cualquier ImageFolder/DataLoader (evita el
+    # FileNotFoundError [WinError 3] crudo cuando falta el dataset).
+    ensure_dataset_ready(PROCESSED_DIR)
 
     train_ds, val_ds, _, train_loader, val_loader, _ = make_loaders(
         PROCESSED_DIR,

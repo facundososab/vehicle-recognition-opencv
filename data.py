@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -7,6 +8,64 @@ from torchvision import transforms
 from torchvision.datasets import ImageFolder
 
 from config import BATCH_SIZE, IMAGENET_MEAN, IMAGENET_STD, IMG_SIZE
+
+# Extensiones de imagen reconocidas (mismo set que prepare_dataset.py /
+# prepare_custom.py). Filtra falsos positivos de archivos sueltos.
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+# Hint de preparación del dataset (espejo de prepare_dataset.py:88-92).
+DEFAULT_PREP_HINT = "Ejecutá primero: python prepare_dataset.py --clean --max-per-class 1000"
+# Hint para el pipeline custom (prepare_custom.py genera data/custom).
+CUSTOM_PREP_HINT = "Ejecutá primero: python prepare_custom.py"
+
+
+def _has_image(split_dir: Path) -> bool:
+    """Devuelve True si el directorio contiene al menos un archivo de imagen.
+
+    Busca con rglob (encuentra imágenes anidadas split/clase/img, como espera
+    ImageFolder) y corta en la primera coincidencia. La verificación de
+    extensión evita falsos positivos por archivos que no son imágenes.
+    """
+    for candidate in split_dir.rglob("*"):
+        if candidate.is_file() and candidate.suffix.lower() in IMAGE_EXTENSIONS:
+            return True
+    return False
+
+
+def ensure_dataset_ready(base_dir, splits=("train", "val", "test"), hint=None):
+    """Pre-flight check del dataset antes de construir cualquier ImageFolder/DataLoader.
+
+    Verificación pura de filesystem (pathlib) — sin torch/torchvision, sin
+    DataLoader y sin spawn de workers, por lo que es segura para ejecutarse
+    en el proceso main. En caso de fallo imprime un mensaje amigable en
+    stderr y lanza RuntimeError (NUNCA FileNotFoundError), con el hint de
+    preparación correspondiente.
+
+    Args:
+        base_dir: raíz del dataset con un subdirectorio por split (layout ImageFolder).
+        splits: nombres de splits a verificar. Default: train+val+test.
+                ``("test",)`` permite uso solo-evaluación.
+        hint: mensaje de ayuda opcional. Default: DEFAULT_PREP_HINT.
+
+    Returns:
+        None en éxito (silencioso).
+    """
+    hint = hint or DEFAULT_PREP_HINT
+    base = Path(base_dir)
+    if not base.is_dir():
+        msg = f"No encontré el dataset en {base}. {hint}"
+        print(msg, file=sys.stderr)
+        raise RuntimeError(msg)
+    for split in splits:
+        split_dir = base / split
+        if not split_dir.is_dir():
+            msg = f"Falta el split '{split}' en {base}. {hint}"
+            print(msg, file=sys.stderr)
+            raise RuntimeError(msg)
+        if not _has_image(split_dir):
+            msg = f"El split '{split}' en {base} no tiene imágenes. {hint}"
+            print(msg, file=sys.stderr)
+            raise RuntimeError(msg)
 
 
 class MixupCollate:

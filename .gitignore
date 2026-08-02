@@ -8,3 +8,5 @@ __pycache__/
 models/*.pt
 models/*.onnx
 models/history.json
+
+.atl/
