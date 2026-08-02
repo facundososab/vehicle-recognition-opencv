@@ -101,6 +101,7 @@ def main():
     args = parser.parse_args()
     
     output_dir = Path(args.output_dir)
+    video_name = Path(args.source).stem  # ej: "video_prueba", "buenos-aires"
     # Crear directorios para cada clase
     for cls in config.FINE_CLASSES:
         (output_dir / cls).mkdir(parents=True, exist_ok=True)
@@ -232,12 +233,12 @@ def main():
                         info.last_frame = frame_idx
                         info.last_hist = hist
                         
-                        track_dir = output_dir / label / f"track_{track_id:04d}"
+                        track_dir = output_dir / label / f"{video_name}_track_{track_id:04d}"
                         track_dir.mkdir(parents=True, exist_ok=True)
                         
                         save_path = track_dir / f"crop_frame{frame_idx:06d}.jpg"
                         cv2.imwrite(str(save_path), crop)
-                        print(f"Guardado {label}: track {track_id}, frame {frame_idx}")
+                        print(f"[{video_name}] Guardado {label}: track {track_id}, frame {frame_idx}")
                         
         # Mostrar el frame principal si no estamos interrumpiendo para etiquetar
         # (Esto actualiza la vista con las cajas)
