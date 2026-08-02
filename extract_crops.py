@@ -9,6 +9,7 @@ import numpy as np
 from ultralytics import YOLO
 
 import config
+from realtime import load_classifier, preprocess_crop, softmax
 
 
 @dataclass
@@ -97,6 +98,13 @@ def main():
     parser.add_argument("--min-hist-dist", type=float, default=config.EXTRACT_MIN_HIST_DIST, help="Distancia mínima de histograma")
     parser.add_argument("--imgsz", type=int, default=640, help="Tamaño de imagen para YOLO")
     parser.add_argument("--max-frames", type=int, default=0, help="Máximo de frames a procesar (0=todos)")
+    parser.add_argument("--assist", action="store_true",
+                        help="Etiquetado asistido: muestra la sugerencia del clasificador fino "
+                             "(Enter/Espacio acepta, c/s/p/v corrige)")
+    parser.add_argument("--onnx", type=Path, default=None,
+                        help="ONNX del clasificador fino (default: models/vehicle_classifier.onnx)")
+    parser.add_argument("--classes", type=Path, default=None,
+                        help="JSON con las clases finas (default: models/classes.json)")
     
     args = parser.parse_args()
     
@@ -108,6 +116,17 @@ def main():
         
     print(f"Cargando modelo YOLO: {args.detector}")
     detector = YOLO(args.detector)
+
+    # Clasificador fino para etiquetado asistido (opcional, solo con --assist).
+    assist_net = None
+    assist_names = None
+    if args.assist:
+        try:
+            assist_net, assist_names = load_classifier(args.onnx, args.classes)
+            print("Asistencia activada: Enter/Espacio acepta la sugerencia del clasificador fino.")
+        except (FileNotFoundError, RuntimeError) as exc:
+            print(f"AVISO: no se pudo cargar el clasificador para asistir: {exc}")
+            print("Se continúa en modo manual (c/s/p/v).")
     
     # Solo nos interesan car y truck; bus/motorcycle los resuelve YOLO.
     allowed_coarse = {"car", "truck"}
@@ -132,6 +151,8 @@ def main():
     
     print("\nIniciando procesamiento. Controles durante la extracción:")
     print("c: car | s: suv | p: pickup | v: van | x: ignorar | q: salir")
+    if args.assist:
+        print("Modo asistido: Enter/Espacio = aceptar la sugerencia del clasificador.")
     
     while cap.isOpened() and not quit_requested:
         ret, frame = cap.read()
@@ -207,13 +228,45 @@ def main():
                     
                     # Mostrar recorte para etiquetar
                     crop_display = cv2.resize(crop, (300, 300))
+
+                    # Sugerencia del clasificador fino (etiquetado asistido).
+                    # Se calcula con la MISMA ruta desplegada que realtime.py
+                    # (preprocess_crop + cv2.dnn + softmax). Es solo una
+                    # sugerencia: el humano decide, Enter/Espacio la acepta.
+                    sug_cls = None
+                    if assist_net is not None:
+                        try:
+                            inp = preprocess_crop(crop)
+                            assist_net.setInput(inp[None])  # cv2.dnn necesita el eje batch
+                            probs = softmax(assist_net.forward())
+                            idx = int(probs.argmax())
+                            sug_cls = assist_names[idx]
+                            sug_conf = float(probs[idx])
+                            print(f"[assist] sugerencia: {sug_cls} ({sug_conf:.0%}) — Enter acepta, "
+                                  f"c/s/p/v corrige", flush=True)
+                            cv2.putText(
+                                crop_display, f"Sugerencia: {sug_cls} ({sug_conf:.0%})",
+                                (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2,
+                            )
+                            cv2.putText(
+                                crop_display, "Enter=aceptar  c/s/p/v=corregir  x=skip  q=salir",
+                                (8, 292), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1,
+                            )
+                        except Exception as exc:
+                            print(f"[assist] ERROR calculando la sugerencia: {type(exc).__name__}: {exc}",
+                                  flush=True)
+                            sug_cls = None  # si la inferencia falla, seguimos manual
+
                     cv2.imshow(crop_win, crop_display)
-                    
+
                     # Esperar tecla
                     while True:
                         key = cv2.waitKey(0)
+                        if sug_cls is not None and key in (13, 32):  # Enter o Espacio
+                            label = sug_cls
+                            break
                         label = get_label_from_key(key)
-                        
+
                         if label:
                             break
                             
