@@ -98,9 +98,17 @@ def make_combined_loaders(
             print(f"AVISO: {train_dir} no existe, se omite.")
             continue
 
-        t_ds = ImageFolder(train_dir, transform=train_transform())
-        v_ds = ImageFolder(val_dir, transform=eval_transform())
-        te_ds = ImageFolder(test_dir, transform=eval_transform())
+        # Los datasets secundarios (custom) pueden tener clases vacías si
+        # todavía no se etiquetaron suficientes tracks.  allow_empty evita
+        # que ImageFolder lance FileNotFoundError en esos casos.
+        allow_empty = i > 0
+        t_ds = ImageFolder(train_dir, transform=train_transform(), allow_empty=allow_empty)
+        v_ds = ImageFolder(val_dir, transform=eval_transform(), allow_empty=allow_empty)
+        te_ds = ImageFolder(test_dir, transform=eval_transform(), allow_empty=allow_empty)
+
+        if len(t_ds) == 0:
+            print(f"AVISO: {train_dir} no tiene imágenes, se omite.")
+            continue
 
         if reference_classes is None:
             reference_classes = t_ds.classes
@@ -111,6 +119,7 @@ def make_combined_loaders(
                     f"las de referencia ({reference_classes})"
                 )
 
+        print(f"  {base_dir.name}: train={len(t_ds)} val={len(v_ds)} test={len(te_ds)}")
         train_datasets.append(t_ds)
         val_datasets.append(v_ds)
         test_datasets.append(te_ds)
