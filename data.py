@@ -9,37 +9,42 @@ from config import BATCH_SIZE, IMAGENET_MEAN, IMAGENET_STD, IMG_SIZE
 
 def train_transform():
     return transforms.Compose([
-        # Variaciones moderadas para generalizar mejor a cámaras/video.
+        # Recorte más agresivo: simula ver el vehículo parcialmente (ocluido,
+        # cortado por bordes del frame) como pasa en video CCTV real.
         transforms.RandomResizedCrop(
             IMG_SIZE,
-            scale=(0.78, 1.0),
-            ratio=(0.85, 1.15),
+            scale=(0.60, 1.0),      # antes (0.78, 1.0)
+            ratio=(0.75, 1.33),     # antes (0.85, 1.15) — más variación de relación de aspecto
         ),
         transforms.RandomHorizontalFlip(p=0.5),
+        # Más deformación de perspectiva para simular ángulo de cámara elevada.
         transforms.RandomPerspective(
-            distortion_scale=0.12,
-            p=0.25,
+            distortion_scale=0.30,  # antes 0.12
+            p=0.40,                 # antes 0.25
         ),
-        transforms.RandomRotation(5),
+        transforms.RandomRotation(12),  # antes 5
         transforms.RandomApply([
             transforms.ColorJitter(
-                brightness=0.25,
-                contrast=0.25,
-                saturation=0.20,
-                hue=0.03,
+                brightness=0.30,
+                contrast=0.30,
+                saturation=0.25,
+                hue=0.05,
             )
-        ], p=0.7),
-        # Simula motion blur típico de cámaras CCTV/video real.
+        ], p=0.75),
+        # Simula motion blur y baja resolución de cámaras CCTV.
         transforms.RandomApply([
-            transforms.GaussianBlur(kernel_size=5, sigma=(0.1, 2.0)),
-        ], p=0.25),
-        transforms.RandomAutocontrast(p=0.10),
+            transforms.GaussianBlur(kernel_size=5, sigma=(0.1, 2.5)),
+        ], p=0.40),                 # antes 0.25
+        # Sharpness aleatoria: algunas cámaras sobre-afilan la imagen.
+        transforms.RandomAdjustSharpness(sharpness_factor=2, p=0.15),
+        transforms.RandomAutocontrast(p=0.15),
         transforms.ToTensor(),
         transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+        # Más erasing: simula partes del vehículo ocluidas por otros objetos.
         transforms.RandomErasing(
-            p=0.20,
-            scale=(0.02, 0.10),
-            ratio=(0.5, 2.0),
+            p=0.35,                 # antes 0.20
+            scale=(0.02, 0.15),     # antes (0.02, 0.10)
+            ratio=(0.3, 3.3),
         ),
     ])
 

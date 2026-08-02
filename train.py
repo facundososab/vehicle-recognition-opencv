@@ -5,6 +5,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
+from torch.utils.data import DataLoader
 
 from config import (
     BATCH_SIZE,
@@ -34,6 +35,22 @@ def set_seed(seed: int):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+
+
+def compute_class_weights(dataset, num_classes: int, device: torch.device) -> torch.Tensor:
+    """Calcula pesos de clase inversos a la frecuencia para CrossEntropyLoss.
+
+    Para clases perfectamente balanceadas los pesos son todos iguales.
+    Si hay desequilibrio residual (p.ej. van tiene más muestras que car),
+    los pesos compensan automáticamente sin necesidad de ajuste manual.
+    """
+    counts = torch.zeros(num_classes)
+    for _, label in dataset:
+        counts[label] += 1
+
+    # Peso = N_total / (num_classes * count_i). Normalizado para que sumen num_classes.
+    weights = counts.sum() / (num_classes * counts.clamp(min=1))
+    return weights.to(device)
 
 
 def run_epoch(model, loader, criterion, device, optimizer=None):
@@ -68,6 +85,45 @@ def run_epoch(model, loader, criterion, device, optimizer=None):
     return total_loss / total, correct / total
 
 
+def run_epoch_with_per_class(model, loader, criterion, device, num_classes: int):
+    """Corre una época de validación y devuelve accuracy por clase.
+
+    Útil para detectar qué clase específica está siendo confundida con van
+    o entre sí, sin tener que correr evaluate.py completo cada época.
+    """
+    model.eval()
+
+    total_loss = 0.0
+    correct = 0
+    total = 0
+    class_correct = torch.zeros(num_classes)
+    class_total = torch.zeros(num_classes)
+
+    with torch.no_grad():
+        for images, labels in loader:
+            images = images.to(device)
+            labels = labels.to(device)
+
+            logits = model(images)
+            loss = criterion(logits, labels)
+
+            total_loss += loss.item() * images.size(0)
+            preds = logits.argmax(dim=1)
+            correct += (preds == labels).sum().item()
+            total += images.size(0)
+
+            for c in range(num_classes):
+                mask = labels == c
+                class_correct[c] += (preds[mask] == c).sum().item()
+                class_total[c] += mask.sum().item()
+
+    per_class_acc = {
+        c: float(class_correct[c] / class_total[c]) if class_total[c] > 0 else 0.0
+        for c in range(num_classes)
+    }
+    return total_loss / total, correct / total, per_class_acc
+
+
 def main():
     set_seed(SEED)
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
@@ -77,15 +133,24 @@ def main():
         batch_size=BATCH_SIZE,
     )
     class_names = train_ds.classes
+    num_classes = len(class_names)
 
     device = get_device()
     print(f"Device: {device}")
-    print(f"Clases ({len(class_names)}): {class_names}")
+    print(f"Clases ({num_classes}): {class_names}")
     print(f"Train: {len(train_ds)} | Val: {len(val_ds)}")
 
-    model = build_model(len(class_names), pretrained=True).to(device)
+    model = build_model(num_classes, pretrained=True).to(device)
 
-    criterion = nn.CrossEntropyLoss(label_smoothing=LABEL_SMOOTHING)
+    # Class weights: penaliza más los errores sobre clases con menos muestras.
+    # Reduce el bias hacia la clase mayoritaria (o la más "fácil" de predecir).
+    class_weights = compute_class_weights(train_ds, num_classes, device)
+    print(f"Class weights: { {name: f'{w:.3f}' for name, w in zip(class_names, class_weights.cpu())} }")
+
+    criterion = nn.CrossEntropyLoss(
+        weight=class_weights,
+        label_smoothing=LABEL_SMOOTHING,
+    )
     optimizer = optim.AdamW(
         model.parameters(),
         lr=LEARNING_RATE,
@@ -109,12 +174,19 @@ def main():
         train_loss, train_acc = run_epoch(
             model, train_loader, criterion, device, optimizer
         )
-        val_loss, val_acc = run_epoch(
-            model, val_loader, criterion, device
+        val_loss, val_acc, per_class_acc = run_epoch_with_per_class(
+            model, val_loader, criterion, device, num_classes
         )
         scheduler.step(val_loss)
 
         lr = optimizer.param_groups[0]["lr"]
+
+        # Log de accuracy por clase para detectar bias por van u otras clases.
+        per_class_str = " | ".join(
+            f"{class_names[c]} {per_class_acc[c]:.0%}"
+            for c in range(num_classes)
+        )
+
         history.append({
             "epoch": epoch,
             "lr": lr,
@@ -122,6 +194,7 @@ def main():
             "train_acc": train_acc,
             "val_loss": val_loss,
             "val_acc": val_acc,
+            "val_per_class_acc": {class_names[c]: per_class_acc[c] for c in range(num_classes)},
         })
 
         improved = val_loss < (best_val_loss - EARLY_STOPPING_MIN_DELTA)
@@ -148,6 +221,7 @@ def main():
             f"train loss {train_loss:.4f} acc {train_acc:.2%} | "
             f"val loss {val_loss:.4f} acc {val_acc:.2%}{marker}"
         )
+        print(f"  Per-class val acc: {per_class_str}")
 
         if epochs_without_improvement >= EARLY_STOPPING_PATIENCE:
             print(

@@ -2,6 +2,7 @@ import argparse
 import json
 import random
 from pathlib import Path
+from typing import Tuple
 
 import numpy as np
 import torch
@@ -30,11 +31,23 @@ def set_seed(seed: int) -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
 
+def compute_class_weights(dataset, num_classes: int, device: torch.device) -> torch.Tensor:
+    """Calcula pesos de clase inversos a la frecuencia para CrossEntropyLoss.
+
+    Para clases perfectamente balanceadas los pesos son todos iguales.
+    Si hay desequilibrio residual, los pesos compensan automáticamente.
+    """
+    counts = torch.zeros(num_classes)
+    for _, label in dataset:
+        counts[label] += 1
+    weights = counts.sum() / (num_classes * counts.clamp(min=1))
+    return weights.to(device)
+
 def run_epoch(
-    model: nn.Module, 
-    loader: torch.utils.data.DataLoader, 
-    criterion: nn.Module, 
-    device: torch.device, 
+    model: nn.Module,
+    loader: torch.utils.data.DataLoader,
+    criterion: nn.Module,
+    device: torch.device,
     optimizer: optim.Optimizer = None
 ) -> Tuple[float, float]:
     """Ejecuta una época de entrenamiento o validación."""
@@ -43,29 +56,65 @@ def run_epoch(
     total_loss = 0.0
     correct = 0
     total = 0
-    
+
     context = torch.enable_grad() if training else torch.no_grad()
     with context:
         for images, labels in loader:
             images = images.to(device)
             labels = labels.to(device)
-            
+
             if training:
                 optimizer.zero_grad(set_to_none=True)
-                
+
             logits = model(images)
             loss = criterion(logits, labels)
-            
+
             if training:
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 optimizer.step()
-                
+
             total_loss += loss.item() * images.size(0)
             correct += (logits.argmax(dim=1) == labels).sum().item()
             total += images.size(0)
-            
+
     return total_loss / total, correct / total
+
+def run_epoch_with_per_class(
+    model: nn.Module,
+    loader: torch.utils.data.DataLoader,
+    criterion: nn.Module,
+    device: torch.device,
+    num_classes: int,
+) -> Tuple[float, float, dict]:
+    """Corre una época de validación y devuelve accuracy por clase."""
+    model.eval()
+    total_loss = 0.0
+    correct = 0
+    total = 0
+    class_correct = torch.zeros(num_classes)
+    class_total = torch.zeros(num_classes)
+
+    with torch.no_grad():
+        for images, labels in loader:
+            images = images.to(device)
+            labels = labels.to(device)
+            logits = model(images)
+            loss = criterion(logits, labels)
+            total_loss += loss.item() * images.size(0)
+            preds = logits.argmax(dim=1)
+            correct += (preds == labels).sum().item()
+            total += images.size(0)
+            for c in range(num_classes):
+                mask = labels == c
+                class_correct[c] += (preds[mask] == c).sum().item()
+                class_total[c] += mask.sum().item()
+
+    per_class_acc = {
+        c: float(class_correct[c] / class_total[c]) if class_total[c] > 0 else 0.0
+        for c in range(num_classes)
+    }
+    return total_loss / total, correct / total, per_class_acc
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Script de fine-tuning para el modelo de reconocimiento de vehículos.")
@@ -126,7 +175,14 @@ def main() -> None:
     model.load_state_dict(checkpoint['model_state_dict'])
     model = model.to(device)
 
-    criterion = nn.CrossEntropyLoss(label_smoothing=LABEL_SMOOTHING)
+    # Class weights: reduce bias hacia clases sobrerepresentadas (ej: van).
+    class_weights = compute_class_weights(train_ds, num_classes, device)
+    print(f"Class weights: { {name: f'{w:.3f}' for name, w in zip(class_names, class_weights.cpu())} }")
+
+    criterion = nn.CrossEntropyLoss(
+        weight=class_weights,
+        label_smoothing=LABEL_SMOOTHING,
+    )
 
     history: list[dict] = []
 
@@ -164,12 +220,21 @@ def main() -> None:
         print("-" * 20)
         
         train_loss, train_acc = run_epoch(model, train_loader, criterion, device, optimizer)
-        val_loss, val_acc = run_epoch(model, val_loader, criterion, device, None)
+        val_loss, val_acc, per_class_acc = run_epoch_with_per_class(
+            model, val_loader, criterion, device, num_classes
+        )
 
         if scheduler is not None:
             scheduler.step(val_loss)
 
         lr = optimizer.param_groups[0]["lr"]
+
+        # Log de accuracy por clase para detectar bias.
+        per_class_str = " | ".join(
+            f"{class_names[c]} {per_class_acc[c]:.0%}"
+            for c in range(num_classes)
+        )
+
         history.append({
             "epoch": epoch,
             "lr": lr,
@@ -177,6 +242,7 @@ def main() -> None:
             "train_acc": train_acc,
             "val_loss": val_loss,
             "val_acc": val_acc,
+            "val_per_class_acc": {class_names[c]: per_class_acc[c] for c in range(num_classes)},
         })
 
         improved = val_loss < (best_val_loss - EARLY_STOPPING_MIN_DELTA)
@@ -203,6 +269,7 @@ def main() -> None:
             f"train loss {train_loss:.4f} acc {train_acc:.2%} | "
             f"val loss {val_loss:.4f} acc {val_acc:.2%}{marker}"
         )
+        print(f"  Per-class val acc: {per_class_str}")
 
         if epochs_no_improve >= EARLY_STOPPING_PATIENCE:
             print(
