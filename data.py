@@ -9,6 +9,39 @@ from torchvision.datasets import ImageFolder
 from config import BATCH_SIZE, IMAGENET_MEAN, IMAGENET_STD, IMG_SIZE
 
 
+class MixupCollate:
+    """Collate function con Mixup, serializable para multiprocessing en Windows.
+
+    Una closure (función local) no puede picklarse con el método 'spawn' que
+    usa Windows (y Python 3.14+ en general). Esta clase reemplaza la closure
+    y es completamente picklable porque no captura variables del entorno externo.
+
+    Mixup mezcla pares aleatorios de imágenes y etiquetas con un coeficiente
+    λ ~ Beta(alpha, alpha). Suaviza las fronteras entre clases ambiguas
+    (car ↔ SUV, car ↔ pickup) y mejora la calibración de confianza del modelo.
+    """
+
+    def __init__(self, alpha: float, num_classes: int):
+        self.alpha = alpha
+        self.num_classes = num_classes
+
+    def __call__(self, batch):
+        images, labels = zip(*batch)
+        images = torch.stack(images)
+        labels = torch.tensor(labels, dtype=torch.long)
+
+        labels_oh = torch.zeros(len(labels), self.num_classes)
+        labels_oh.scatter_(1, labels.unsqueeze(1), 1.0)
+
+        lam = float(np.random.beta(self.alpha, self.alpha))
+        idx = torch.randperm(len(images))
+
+        mixed_images = lam * images + (1 - lam) * images[idx]
+        mixed_labels = lam * labels_oh + (1 - lam) * labels_oh[idx]
+
+        return mixed_images, mixed_labels
+
+
 def train_transform():
     return transforms.Compose([
         # Recorte más agresivo: simula ver el vehículo parcialmente (ocluido,
@@ -65,36 +98,9 @@ def eval_transform():
     ])
 
 
-def mixup_collate(alpha: float = 0.3):
-    """Devuelve una función collate con Mixup para el DataLoader de training.
-
-    Mixup mezcla pares aleatorios de imágenes y sus etiquetas con un coeficiente
-    λ ~ Beta(alpha, alpha). Esto suaviza las fronteras entre clases ambiguas
-    (car ↔ SUV, car ↔ pickup) y mejora la calibración de confianza del modelo.
-
-    Las etiquetas resultantes son vectores suaves (soft labels), por lo que el
-    criterio debe ser CrossEntropyLoss que acepta distribuciones de probabilidad
-    (no índices enteros) — PyTorch ≥ 2.0 lo soporta nativamente.
-    """
-    def collate_fn(batch):
-        images, labels = zip(*batch)
-        images = torch.stack(images)
-        labels = torch.tensor(labels, dtype=torch.long)
-        num_classes = int(labels.max().item()) + 1  # se actualiza en cada batch
-
-        # Convertir labels a one-hot para la mezcla
-        labels_oh = torch.zeros(len(labels), num_classes)
-        labels_oh.scatter_(1, labels.unsqueeze(1), 1.0)
-
-        lam = float(np.random.beta(alpha, alpha))
-        idx = torch.randperm(len(images))
-
-        mixed_images = lam * images + (1 - lam) * images[idx]
-        mixed_labels = lam * labels_oh + (1 - lam) * labels_oh[idx]
-
-        return mixed_images, mixed_labels
-
-    return collate_fn
+def mixup_collate(alpha: float = 0.3, num_classes: int = 4) -> MixupCollate:
+    """Atajo para crear un MixupCollate. Mantenido por compatibilidad."""
+    return MixupCollate(alpha=alpha, num_classes=num_classes)
 
 
 def make_loaders(base_dir: Path, batch_size: int = BATCH_SIZE, mixup_alpha: float = 0.0):
@@ -105,13 +111,14 @@ def make_loaders(base_dir: Path, batch_size: int = BATCH_SIZE, mixup_alpha: floa
     if train_ds.classes != val_ds.classes or train_ds.classes != test_ds.classes:
         raise RuntimeError("Las clases de train/val/test no coinciden")
 
+    num_classes = len(train_ds.classes)
     common = dict(
         batch_size=batch_size,
         num_workers=2,
         persistent_workers=False,
     )
-    # Mixup solo en train. Val y test usan collate estándar.
-    train_collate = mixup_collate(mixup_alpha) if mixup_alpha > 0 else None
+    # MixupCollate es una clase (picklable) — compatible con multiprocessing spawn.
+    train_collate = MixupCollate(mixup_alpha, num_classes) if mixup_alpha > 0 else None
     train_loader = DataLoader(
         train_ds, shuffle=True, collate_fn=train_collate, **common
     )
@@ -193,7 +200,8 @@ def make_combined_loaders(
         replacement=True,
     )
 
-    train_collate = mixup_collate(mixup_alpha) if mixup_alpha > 0 else None
+    num_classes = len(reference_classes) if reference_classes else 4
+    train_collate = MixupCollate(mixup_alpha, num_classes) if mixup_alpha > 0 else None
     common = dict(
         batch_size=batch_size,
         num_workers=2,
