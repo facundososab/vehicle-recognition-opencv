@@ -1,8 +1,10 @@
 import sys
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
+from PIL import Image
 from torch.utils.data import ConcatDataset, DataLoader, WeightedRandomSampler
 from torchvision import transforms
 from torchvision.datasets import ImageFolder
@@ -101,6 +103,32 @@ class MixupCollate:
         return mixed_images, mixed_labels
 
 
+class LowResSimulation:
+    """Simula crops CCTV low-res: downscale a lado menor [min_side,max_side]
+    y upscale al tamaño original. Espeja realtime.preprocess_crop
+    (INTER_AREA down / INTER_CUBIC up, round() en ambos ejes).
+    PIL(RGB)->PIL(RGB); picklable (sin lambdas)."""
+
+    def __init__(self, p: float = 0.5, min_side: int = 32, max_side: int = 120):
+        self.p = p
+        self.min_side = min_side
+        self.max_side = max_side
+
+    def __call__(self, img):
+        if np.random.random() >= self.p:
+            return img
+        arr = np.asarray(img)                      # PIL RGB -> HxWx3 uint8
+        h, w = arr.shape[:2]
+        target = int(np.random.randint(self.min_side, self.max_side + 1))
+        scale = target / min(h, w)
+        nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+        small = cv2.resize(arr, (nw, nh), interpolation=cv2.INTER_AREA)   # down
+        up_scale = min(h, w) / min(nh, nw)                                # >= 1
+        uw, uh = max(1, round(nw * up_scale)), max(1, round(nh * up_scale))
+        up = cv2.resize(small, (uw, uh), interpolation=cv2.INTER_CUBIC)   # up
+        return Image.fromarray(up)
+
+
 def train_transform():
     return transforms.Compose([
         # Recorte más agresivo: simula ver el vehículo parcialmente (ocluido,
@@ -116,6 +144,12 @@ def train_transform():
             p=0.40,
         ),
         transforms.RandomRotation(12),
+        # Simula la degradación del path de serving: los crops reales CCTV de
+        # 40-100px llegan al clasificador upscaleados a IMG_SIZE. Degrada la
+        # resolución de entrenamiento con la MISMA política de interpolación
+        # que realtime.preprocess_crop (INTER_AREA down / INTER_CUBIC up).
+        # La clase maneja su propio p=0.5: NO envolver en RandomApply.
+        LowResSimulation(),
         transforms.RandomApply([
             transforms.ColorJitter(
                 brightness=0.30,
