@@ -201,25 +201,48 @@ El pipeline de video clasifica en dos niveles:
   (todo pasa por fine).
 
 Para medir la calidad de las predicciones del pipeline sobre recortes reales
-(sin andar a mano con el video):
+(sin andar a mano con el video), primero etiquetá crops reales de tus videos:
 
 ```bash
-python evaluate_realtime_crops.py --data-dir ./data/crops_reales
+python extract_crops.py --source videos/video_prueba.mp4
+python extract_crops.py --source videos/buenos-aires.webm
 ```
 
-- `--data-dir` debe contener subcarpetas por clase (`car/`, `truck/`, `suv/`,
-  `van/`, `pickup/`) con los `.jpg` recortados de tu escenario.
+Cada crop se etiqueta interactivamente (`c`: car, `s`: suv, `p`: pickup,
+`v`: van, `x`: skip, `q`: salir; `Enter`/`Espacio` acepta la sugerencia del
+clasificador con `--assist`). Apuntá a ~100-300 crops por clase y dejá que
+queden crops chicos (lado menor en `[VIDEO_MIN_CROP_SIZE, VIDEO_CLASSIFY_MIN_SIZE)`)
+para poder medir el tier coarse. Los labels quedan en
+`data/custom_raw/<clase>/`.
+
+```bash
+python evaluate_realtime_crops.py --data-dir ./data/custom_raw
+```
+
+- `--data-dir` debe contener subcarpetas por clase fina (`car/`, `pickup/`,
+  `suv/`, `van/`) con los `.jpg` etiquetados de tu escenario. Las clases
+  `bus`/`truck`/`motorcycle` las resuelve YOLO, no el clasificador fino.
 - Reporta distribución por tier (coarse vs fine), matriz de confusión,
   classification report, histogramas de confianza/margen y barrrido de umbrales.
-- `--before` / `--after` comparan configuraciones distintas de umbrales
-  (`--conf-a` / `--conf-b`, `--margin-a` / `--margin-b`, `--early-a` /
-  `--early-b`) para validar un cambio antes de aplicarlo.
+- Comparar dos configuraciones de umbrales: `--conf-a`/`--margin-a`/`--early-a`
+  (set A) contra `--conf-b`/`--margin-b`/`--early-b` (set B) — por ejemplo los
+  valores viejos vs los nuevos — y ver el before/after lado a lado.
 - `--sweep` barre combinaciones de confianza × margen y muestra la tasa de
-  aceptación temprana.
+  aceptación temprana, para elegir el punto de operación.
 
-Los umbrales actuales (`VIDEO_CLASSIFIER_CONF`, `VIDEO_CLASS_MARGIN`,
-`VIDEO_EARLY_CONF`) todavía no están ajustados con datos etiquetados reales:
-no los tomes como definitivos hasta correr la evaluación con un set etiquetado.
+### Recalibrar los umbrales
+
+1. Corré `python evaluate_realtime_crops.py --data-dir ./data/custom_raw --sweep`.
+2. Elegí el punto de operación que cumpla: unknown en `>= VIDEO_CLASSIFY_MIN_SIZE`
+   `< 30%`, early pass `>= 25%`, y accuracy clasificada `>=` la de las gates actuales.
+3. Escribí los valores elegidos en `config.py` (`VIDEO_CLASSIFIER_CONF`,
+   `VIDEO_CLASS_MARGIN`, `VIDEO_EARLY_CONF`) con un comentario citando el
+   comando del sweep y la fecha.
+
+Los umbrales actuales están calibrados con datos etiquetados reales
+(2026-08-03, sweep sobre 224 crops de `data/custom_raw`):
+`VIDEO_CLASSIFIER_CONF=0.50`, `VIDEO_CLASS_MARGIN=0.15`, `VIDEO_EARLY_CONF=0.80`
+(unknown 17.3%, early pass 29.6% en `>= 80px`).
 
 ## Qué hacer si sigue fallando desde atrás
 

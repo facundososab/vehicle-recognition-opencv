@@ -37,11 +37,11 @@ IMAGENET_STD = (0.229, 0.224, 0.225)
 
 # Video / tracking.
 VIDEO_DETECTOR_CONF = 0.35
-VIDEO_CLASSIFIER_CONF = 0.60        # subido de 0.55 → menos clasificaciones dudosas
-VIDEO_CLASS_MARGIN = 0.20           # subido de 0.10 → exige mayor diferencia entre top-1 y top-2
+VIDEO_CLASSIFIER_CONF = 0.50        # recalibrado 2026-08-03 (sweep T11: python evaluate_realtime_crops.py --sweep) → unknown <30% en >=80px
+VIDEO_CLASS_MARGIN = 0.15           # recalibrado 2026-08-03 (mismo sweep) → margen top1-top2
 VIDEO_EMA_ALPHA = 0.20              # bajado de 0.30 → más peso al historial del track (menos ruido)
 VIDEO_MIN_TRACK_FRAMES = 3          # subido de 2 → espera más frames antes de mostrar etiqueta
-VIDEO_EARLY_CONF = 0.85             # subido de 0.80 → más exigente para clasificar pronto
+VIDEO_EARLY_CONF = 0.80             # recalibrado 2026-08-03 (mismo sweep) → early pass >=25% en >=floor
 VIDEO_TRACK_TTL = 60
 VIDEO_CROP_PADDING = 0.06
 VIDEO_MIN_CROP_SIZE = 40
